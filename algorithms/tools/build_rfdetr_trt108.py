@@ -43,8 +43,14 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Convert RF-DETR ONNX to a TensorRT 10.8 FP16 engine with "
-            "fixed batch size 64."
+            "fixed batch size 64 (configurable via --batch-size)."
         )
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=FIXED_BATCH_SIZE,
+        help="fixed batch size for the engine (default 64; use 128 for larger batching)",
     )
     parser.add_argument(
         "--onnx",
@@ -109,6 +115,7 @@ def validate_engine(
     engine_file: Path,
     logger: trt.ILogger,
     input_name: str,
+    input_shape: tuple[int, ...],
 ) -> None:
     print("\n[4/5] Deserializing and validating the new engine...")
 
@@ -123,9 +130,9 @@ def validate_engine(
         for shape in engine.get_tensor_profile_shape(input_name, 0)
     )
     expected_profile = (
-        FIXED_INPUT_SHAPE,
-        FIXED_INPUT_SHAPE,
-        FIXED_INPUT_SHAPE,
+        input_shape,
+        input_shape,
+        input_shape,
     )
 
     print("Engine profile:")
@@ -135,7 +142,7 @@ def validate_engine(
 
     if profile != expected_profile:
         raise RuntimeError(
-            "The engine profile is not fixed batch 64: "
+            "The engine profile is not fixed batch: "
             f"expected={expected_profile}, actual={profile}"
         )
 
@@ -145,18 +152,18 @@ def validate_engine(
 
     declared_shape = as_shape(engine.get_tensor_shape(input_name))
     if -1 in declared_shape:
-        if not context.set_input_shape(input_name, FIXED_INPUT_SHAPE):
+        if not context.set_input_shape(input_name, input_shape):
             raise RuntimeError(
-                f"Could not set runtime input shape to {FIXED_INPUT_SHAPE}"
+                f"Could not set runtime input shape to {input_shape}"
             )
 
     runtime_shape = as_shape(context.get_tensor_shape(input_name))
     print("Declared input shape:", declared_shape)
     print("Runtime input shape: ", runtime_shape)
-    if runtime_shape != FIXED_INPUT_SHAPE:
+    if runtime_shape != input_shape:
         raise RuntimeError(
             "Unexpected runtime input shape: "
-            f"expected={FIXED_INPUT_SHAPE}, actual={runtime_shape}"
+            f"expected={input_shape}, actual={runtime_shape}"
         )
 
     print("Engine I/O tensors:")
@@ -179,6 +186,8 @@ def build_engine(args: argparse.Namespace) -> Path:
     engine_path = args.engine.expanduser().resolve()
     temporary_path = engine_path.with_name(engine_path.name + ".building")
 
+    input_shape = (int(args.batch_size), 3, 432, 432)
+
     if args.workspace_gib <= 0:
         raise ValueError("--workspace-gib must be greater than zero")
     if parse_version(trt.__version__) != EXPECTED_TRT_MAJOR_MINOR:
@@ -200,7 +209,7 @@ def build_engine(args: argparse.Namespace) -> Path:
     print("TensorRT version: ", trt.__version__)
     print("ONNX:             ", onnx_path)
     print("Engine:           ", engine_path)
-    print("Input shape:      ", FIXED_INPUT_SHAPE)
+    print("Input shape:      ", input_shape)
     print("Precision:         FP16 mixed precision")
     print("Workspace limit:  ", f"{args.workspace_gib:g} GiB")
 
@@ -247,7 +256,7 @@ def build_engine(args: argparse.Namespace) -> Path:
             f"expected={EXPECTED_ONNX_SHAPE}, actual={onnx_shape}"
         )
 
-    print("\n[2/5] Configuring fixed batch-64 FP16 profile...")
+    print("\n[2/5] Configuring fixed FP16 profile...")
     config = builder.create_builder_config()
     workspace_bytes = int(args.workspace_gib * GIB)
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_bytes)
@@ -258,18 +267,18 @@ def build_engine(args: argparse.Namespace) -> Path:
     # Do not use its return value as a Boolean; validate the stored shapes.
     profile.set_shape(
         input_name,
-        FIXED_INPUT_SHAPE,
-        FIXED_INPUT_SHAPE,
-        FIXED_INPUT_SHAPE,
+        input_shape,
+        input_shape,
+        input_shape,
     )
 
     actual_profile = tuple(
         as_shape(shape) for shape in profile.get_shape(input_name)
     )
     expected_profile = (
-        FIXED_INPUT_SHAPE,
-        FIXED_INPUT_SHAPE,
-        FIXED_INPUT_SHAPE,
+        input_shape,
+        input_shape,
+        input_shape,
     )
     if actual_profile != expected_profile or not profile:
         raise RuntimeError(
@@ -305,7 +314,7 @@ def build_engine(args: argparse.Namespace) -> Path:
     del builder
     gc.collect()
 
-    validate_engine(temporary_path, logger, input_name)
+    validate_engine(temporary_path, logger, input_name, input_shape)
 
     print("\n[5/5] Publishing validated engine...")
     if engine_path.exists():
@@ -320,7 +329,7 @@ def build_engine(args: argparse.Namespace) -> Path:
     print_rule("TensorRT engine build succeeded")
     print("Output:       ", engine_path)
     print("Size:         ", f"{engine_path.stat().st_size / MIB:.2f} MiB")
-    print("Input shape:  ", FIXED_INPUT_SHAPE)
+    print("Input shape:  ", input_shape)
     print("Precision:     FP16 mixed precision")
     return engine_path
 

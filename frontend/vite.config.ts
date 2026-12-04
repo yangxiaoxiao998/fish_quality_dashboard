@@ -71,6 +71,13 @@ export default defineConfig({
         target: process.env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
+      // 云端推理服务（cloud_inference, 默认 8100）：/ci -> /api/v1
+      '/ci': {
+        target: process.env.VITE_CLOUD_INFERENCE_TARGET || 'http://127.0.0.1:8100',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/ci/, '/api/v1'),
+        ws: true,
+      },
     },
   },
 })

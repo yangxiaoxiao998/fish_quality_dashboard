@@ -58,6 +58,7 @@ stop_pid_file "worker"  "$RUNTIME_DIR/rq-worker.pid"
 stop_pid_file "uvicorn" "$RUNTIME_DIR/backend.pid"
 stop_pid_file "vite"    "$RUNTIME_DIR/frontend.pid"
 stop_pid_file "upgrade-manager" "$RUNTIME_DIR/upgrade-manager.pid"
+stop_pid_file "cloud-inference" "$RUNTIME_DIR/cloud-inference.pid"
 
 # 只停止本项目配置启动的 mediamtx，不要误杀系统 mediamtx
 echo "[stop_dev] stopping project mediamtx..."
@@ -65,11 +66,16 @@ stop_pid_file "mediamtx" "$RUNTIME_DIR/mediamtx.pid"
 pkill -f "$MEDIAMTX_BIN $MEDIAMTX_CFG" 2>/dev/null || true
 
 echo "[stop_dev] killing remaining backend (uvicorn / worker)..."
-# 安全 pkill：使用 [xxx] 防自杀
-pkill -f '[u]vicorn.*app.main:app' 2>/dev/null || true
+# 安全 pkill：使用 [xxx] 防自杀。
+# 注意：必须排除 cloud_inference（cloud_inference.app.main:app），否则会误杀云端推理服务。
+pkill -f '[u]vicorn app.main:app' 2>/dev/null || true
 pkill -f '[p]ython -m uvicorn app.main:app' 2>/dev/null || true
 pkill -f '[a]pp.workers.worker_main' 2>/dev/null || true
 pkill -f '[a]pp.services.update.upgrade_manager' 2>/dev/null || true
+
+echo "[stop_dev] stopping cloud_inference (uvicorn cloud_inference.app.main:app)..."
+stop_pid_file "cloud-inference" "$RUNTIME_DIR/cloud-inference.pid"
+pkill -f '[c]loud_inference.app.main:app' 2>/dev/null || true
 
 echo "[stop_dev] killing remaining frontend (vite / npm / node)..."
 pkill -f "[v]ite.*$FRONTEND_PORT" 2>/dev/null || true
@@ -79,15 +85,15 @@ pkill -f '[n]ode.*vite' 2>/dev/null || true
 sleep 2
 
 echo "[stop_dev] port check:"
-ss_check="$(ss -tlnp 2>/dev/null | grep -E ":$BACKEND_PORT|:$FRONTEND_PORT|:8012|:1935|:8554" || true)"
+ss_check="$(ss -tlnp 2>/dev/null | grep -E ":$BACKEND_PORT|:$FRONTEND_PORT|:8012|:1935|:8554|:8100" || true)"
 if [ -z "$ss_check" ]; then
-  echo "  [OK] ports $BACKEND_PORT / $FRONTEND_PORT / 8012 / 1935 / 8554 已释放"
+  echo "  [OK] ports $BACKEND_PORT / $FRONTEND_PORT / 8012 / 1935 / 8554 / 8100 已释放"
 else
   echo "$ss_check"
 fi
 
 echo "[stop_dev] process check:"
-remaining="$(ps -ef | grep -E "[u]vicorn.*app.main:app|[a]pp.workers.worker_main|[v]ite.*$FRONTEND_PORT|[n]pm run dev.*$FRONTEND_PORT|[n]ode.*vite" || true)"
+remaining="$(ps -ef | grep -E "[u]vicorn.*app.main:app|[a]pp.workers.worker_main|[v]ite.*$FRONTEND_PORT|[n]pm run dev.*$FRONTEND_PORT|[n]ode.*vite|[c]loud_inference.app.main:app" || true)"
 if [ -z "$remaining" ]; then
   echo "  [OK] no backend / worker / vite process running"
 else

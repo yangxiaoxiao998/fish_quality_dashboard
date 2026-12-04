@@ -203,6 +203,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     except Exception as exc:  # noqa: BLE001
         print(f"[rsync_backup] scheduler start failed: {exc!r}")
 
+    # 7) 启动实时结果消费者：把 cloud_inference 实时结果并入 fish/video_task。
+    try:
+        from app.services.realtime_result_consumer import (
+            get_realtime_result_consumer,
+        )
+
+        consumer = get_realtime_result_consumer()
+        consumer.start()
+        print(f"[realtime_result] consumer status: {consumer.status()}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[realtime_result] consumer start failed: {exc!r}")
+
     print("=========================================")
     print("[startup] ready")
     print("=========================================")
@@ -223,8 +235,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             from app.services.backup import rsync_backup_service
             rsync_backup_service.stop_scheduler()
+            print("[rsync_backup] scheduler stopped")
         except Exception as exc:  # noqa: BLE001
             print(f"[rsync_backup] scheduler stop failed: {exc!r}")
+        try:
+            from app.services.realtime_result_consumer import (
+                get_realtime_result_consumer,
+            )
+
+            get_realtime_result_consumer().stop()
+            print("[realtime_result] consumer stopped")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[realtime_result] consumer stop failed: {exc!r}")
 
 
 def create_app() -> FastAPI:

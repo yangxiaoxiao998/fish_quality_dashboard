@@ -220,15 +220,21 @@
               -->
               <template v-if="isCameraLive || cameraState === 'starting' || cameraState === 'running' || cameraState === 'reconnecting'">
                 <div class="camera-stream-container">
+                  <!-- 录制/实时态：只显示算法侧回传的标注帧（mask/框/ID）。
+                       算法尚未返回首帧前（积攒批处理中）不展示摄像头原始画面，只显示等待提示。 -->
                   <img
-                    v-if="sharedCameraFrameUrl"
-                    :src="sharedCameraFrameUrl"
-                    alt="Camera Stream"
-                    class="camera-stream-img"
-                    :class="{ 'camera-frame-reconnecting': sharedCameraFrameState === 'reconnecting' }"
-                    @click="handleCameraFrameClick"
-                    @error="onSharedFrameImgError"
+                    v-if="realtimeAnnotatedFrameUrl"
+                    :src="realtimeAnnotatedFrameUrl"
+                    alt="Annotated Stream"
+                    class="camera-stream-img realtime-annotated-img"
                   />
+                  <div
+                    v-else
+                    class="video-status-text realtime-waiting"
+                  >
+                    <i class="fa-solid fa-circle-notch fa-spin"></i>
+                    <span>算法推理中，等待检测结果…</span>
+                  </div>
                   <div class="camera-statusbar">
                     <!-- <div class="status">
                       <span class="k">视频流：</span>
@@ -509,7 +515,7 @@
             >
               <div class="timed-dialog">
                 <div class="timed-dialog-desc">
-                  到达设定时间后，系统会自动停止录制并进入算法处理。
+                  到达设定时间后，系统会自动停止录制；录制过程已实时推理并叠加检测结果。
                 </div>
 
                 <div class="timed-dialog-tip">
@@ -886,13 +892,19 @@
                 <div class="notice-desc">
                   {{
                     timedRecording
-                      ? '本次定时录制进行中，录制结束后系统会自动入队算法处理。'
-                      : '本次录制进行中，停止后系统会自动入队算法处理。'
+                      ? '本次定时录制进行中，画面已实时推理并叠加检测结果。'
+                      : '本次录制进行中，画面已实时推理并叠加检测结果。'
                   }}
-                  结果可在「视频历史记录」中查看，鱼体指标将在算法完成后显示。
+                  鱼体指标实时更新，停止后可到「视频历史记录」查看与生成报表。
                 </div>
               </div>
             </div>
+            <!-- 云端实时推理结果（录制中逐帧推送，旁路展示） -->
+            <RealtimeInferencePanel
+              v-if="isCameraLive || cameraState === 'starting' || cameraState === 'running'"
+              :session-id="currentVideoId"
+              class="realtime-inference-panel-wrap"
+            />
             <div v-else-if="selectedDashboardFish" class="fish-metrics-grid">
               <div class="metric-row">
                 <span class="metric-label">视频编号</span>
@@ -946,10 +958,12 @@
 import { ref, onMounted, onUnmounted, onErrorCaptured, computed, reactive, nextTick, watch } from 'vue'
 import Layout from '@/layout/Layout.vue'
 import { LayoutPanel } from '@/layout'
+import RealtimeInferencePanel from '@/components/dashboard/RealtimeInferencePanel.vue'
 import {
   useCameraJpegFramePolling,
   type CameraFrameState,
 } from '@/composables/useCameraJpegFramePolling'
+import { useRealtimeAnnotatedFrame } from '@/composables/useRealtimeAnnotatedFrame'
 // 注：Dashboard 不再打开"摄像头设置"弹窗。
 // 摄像头设置功能已迁移到 系统设置 → 摄像头设置（admin/system/CameraSettingsPage.vue）。
 // CameraSettings.vue 保留作为旧调用方兼容，本阶段此处不再 import。
@@ -1237,6 +1251,14 @@ const videoDurationLabel = ref<string>('--')       // 录像时长；录制中�
 
 // ---- 任务状态 ----
 const currentVideoId = ref<string>('')
+// 云端实时算法标注帧（与 grounded_sam 视频一致的 mask/框/ID）。
+// 注意：必须在 currentVideoId 声明之后初始化，否则 composable 内部的
+// watch(sessionId) 会在 setup 阶段立即读取 currentVideoId → TDZ ReferenceError。
+const {
+  frameUrl: realtimeAnnotatedFrameUrl,
+  start: startRealtimeAnnotatedFrame,
+  stop: stopRealtimeAnnotatedFrame,
+} = useRealtimeAnnotatedFrame({ sessionId: () => currentVideoId.value })
 const currentVideoStatus = ref<string>('')
 const currentAlgorithm = ref<string>('')
 const totalFish = ref(0)
@@ -2843,11 +2865,20 @@ async function stopCameraCapture() {
     }
 
     if (data.queued && data.video_id) {
-      Message.success(
-        `录制已停止，算法已入队 (job_id=${data.job_id || 'n/a'})`,
-      )
-      // 触发任务状态轮询
-      pollVideoTask(data.video_id)
+      // 实时模式（离线 pipeline 已禁用）下后端返回 queued=true 但无 job_id，
+      // 表示实时推理已在录制过程中完成；此时无需轮询离线任务，也不提示“入队”。
+      if (data.job_id) {
+        Message.success(
+          `录制已停止，算法已入队 (job_id=${data.job_id})`,
+        )
+        // 触发任务状态轮询
+        pollVideoTask(data.video_id)
+      } else {
+        Message.success(
+          data.queue_message
+            || '录制已停止，实时推理已在录制过程中完成。',
+        )
+      }
     } else if (data.video_id && !data.queued) {
       const reason = data.queue_error || data.queue_message || 'video missing or empty'
       Message.warning(`录制已停止，但算法未入队：${reason}`)
@@ -2940,6 +2971,7 @@ function startCameraFramePolling() {
     || cameraState.value === 'stopping'
   ) {
     startSharedFramePolling()
+    startRealtimeAnnotatedFrame()
   }
 }
 
@@ -2955,6 +2987,7 @@ function stopCameraFramePolling() {
     || cameraState.value === 'stopping'
   )
   stopSharedFramePolling({ clearFrame: needClear })
+  stopRealtimeAnnotatedFrame()
 }
 
 function onCameraFrameError() {
@@ -4253,12 +4286,39 @@ onUnmounted(() => {
       overflow: hidden;
       display: flex;
       flex-direction: column;
+      position: relative;
     }
     .camera-stream-img {
       flex: 1;
       width: 100%;
       object-fit: contain;
       cursor: crosshair;
+    }
+    .realtime-annotated-img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      z-index: 2;
+      cursor: crosshair;
+    }
+    .realtime-waiting {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      z-index: 2;
+      color: rgb(148 163 184);
+      font-size: 14px;
+      background: rgb(12 28 48 / 40%);
+      i {
+        font-size: 26px;
+        color: #7dd3fc;
+      }
     }
     .camera-statusbar {
       display: flex;

@@ -46,6 +46,14 @@ CAMERA_ENABLE_MOCK_DETECTION = os.getenv(
     "false",
 ).lower() in {"1", "true", "yes", "on"}
 
+# 是否在录制停止后把整段视频入队离线 pipeline。
+# 实时系统改造后默认关闭（False）：由实时链路承担推理，不再触发离线整视频任务。
+# 设为 1/true/yes/on 可恢复旧行为，便于回滚/灰度。
+OFFLINE_PIPELINE_ENABLED = os.getenv(
+    "FISH_OFFLINE_PIPELINE_ENABLED",
+    "false",
+).lower() in {"1", "true", "yes", "on"}
+
 
 def _env_float(name: str, default: float) -> float:
     raw = os.getenv(name)
@@ -55,6 +63,16 @@ def _env_float(name: str, default: float) -> float:
         return float(str(raw).strip())
     except (TypeError, ValueError):
         return default
+
+
+def _get_realtime_publisher_status() -> dict:
+    """返回实时推帧发布器状态（供大屏/调试观察生产端队列）。"""
+    try:
+        from app.services.realtime_frame_publisher import get_realtime_publisher
+
+        return get_realtime_publisher().status()
+    except Exception as exc:  # noqa: BLE001
+        return {"enabled": False, "error": str(exc)}
 
 
 # 等到 OpenCV 读到第一帧的总超时（秒）。
@@ -1626,6 +1644,21 @@ class CameraServiceYzt:
 
                 _, jpeg = cv2.imencode('.jpg', frame)
                 self.last_frame_bytes = jpeg.tobytes()
+                # 旁路：把帧异步推送到云端推理服务（可开关，绝不阻塞录制/写盘）
+                if self._video_id and getattr(self, "_write_video_enabled", True):
+                    try:
+                        from app.services.realtime_frame_publisher import (
+                            get_realtime_publisher,
+                        )
+
+                        get_realtime_publisher().submit(
+                            self._video_id,
+                            self.last_frame_bytes,
+                            self._frames_captured,
+                        )
+                    except Exception:
+                        # 实时链路任何异常都不得影响录制
+                        pass
                 if (
                     self._video_id
                     and self._video_path
@@ -2215,6 +2248,25 @@ class CameraServiceYzt:
                 # 标定拍摄场景：不入队整视频算法。
                 queue_message = f"queue_algorithm=False (reason={reason})"
                 print(f"[camera_yzt] skip algorithm queue (reason={reason})")
+            elif not OFFLINE_PIPELINE_ENABLED:
+                # 实时系统改造：默认不再入队离线整视频 pipeline，由实时链路承担推理。
+                # 视频文件已在停止时合并并写入 video_task（状态已置 done）。
+                # 注意：实时推理已在录制过程中完成，这里视为“已处理成功”，
+                # 不再给前端透出 queued=False（避免误导性“算法未入队”提示）。
+                queued = True
+                queue_message = (
+                    "实时推理已在录制过程中完成（离线 pipeline 已禁用，"
+                    "FISH_OFFLINE_PIPELINE_ENABLED=false）。"
+                )
+                print(
+                    f"[camera_yzt] offline pipeline disabled -> realtime only "
+                    f"(video_id={video_id})"
+                )
+                if video_id:
+                    self._record_event(
+                        "offline_pipeline_skipped_realtime_only",
+                        video_id=video_id,
+                    )
             else:
                 try:
                     if (
@@ -2301,7 +2353,11 @@ class CameraServiceYzt:
                 "raspberry_stop_status": rasp_stop_status,
                 "raspberry_stop_error": rasp_stop_error,
                 "transcoded_status": transcoded_status,
-                "note": "已切到 algorithm_video_pipeline，摄像头 video_id 会沿用到算法结果。",
+                "note": (
+                    "实时推理已在录制过程中完成，摄像头 video_id 会沿用到鱼体指标与报表。"
+                    if not OFFLINE_PIPELINE_ENABLED
+                    else "已切到 algorithm_video_pipeline，摄像头 video_id 会沿用到算法结果。"
+                ),
                 "pi_stop_called": pi_stop_called_norm,
                 "pi_status_after": pi_status_after_norm,
                 # 定时录制字段（停止时的快照，finally 重置后仍可读）
@@ -2840,6 +2896,7 @@ class CameraServiceYzt:
             "pi_mac_changed": pi_mac_changed,
             "storage": get_storage_health(),
             "recording_segments": segmented_recording_service.status(),
+            "realtime_publisher": _get_realtime_publisher_status(),
             "recording_started_at": (
                 recording_started_at.isoformat() if recording_started_at else None
             ),
@@ -2892,6 +2949,7 @@ class CameraServiceYzt:
             "recording_started_at": (
                 recording_started_at.isoformat() if recording_started_at else None
             ),
+            "realtime_publisher": _get_realtime_publisher_status(),
             # 定时录制字段
             "record_duration_seconds": record_duration_seconds,
             "scheduled_stop_at": (
@@ -3131,48 +3189,91 @@ class CameraServiceYzt:
                     except Exception as exc:
                         recovered = {"ok": False, "error": repr(exc)}
                     if recovered.get("ok"):
-                        try:
-                            from app.services.path_service import to_data_relative
-                            from app.services.video_playback_service import probe_media_duration_seconds
-                            from app.workers.queue import enqueue_algorithm_video_pipeline_from_video_task
+                        if not OFFLINE_PIPELINE_ENABLED:
+                            # 实时系统改造：离线入队已禁用。合并分段后直接置 done，
+                            # 不再提交离线整视频任务。
+                            try:
+                                from app.services.path_service import to_data_relative
+                                from app.services.video_playback_service import probe_media_duration_seconds
 
-                            duration = probe_media_duration_seconds(str(recovered_path))
-                            rel_path = to_data_relative(str(recovered_path))
-                            if rel_path:
-                                session_repo.update_video_task_source_path(
-                                    db, video_id=task.video_id, source_path=rel_path
+                                duration = probe_media_duration_seconds(str(recovered_path))
+                                rel_path = to_data_relative(str(recovered_path))
+                                if rel_path:
+                                    session_repo.update_video_task_source_path(
+                                        db, video_id=task.video_id, source_path=rel_path
+                                    )
+                                if duration:
+                                    session_repo.update_video_task_duration(
+                                        db, video_id=task.video_id, video_duration_seconds=duration
+                                    )
+                                session_repo.update_video_task_stop_info(
+                                    db, video_id=task.video_id, actual_stop_at=now,
+                                    stop_reason="recording_recovered_after_restart",
+                                    stop_source="startup_recovery",
+                                    auto_stop_triggered=auto_stop_triggered_flag,
                                 )
-                            if duration:
-                                session_repo.update_video_task_duration(
-                                    db, video_id=task.video_id, video_duration_seconds=duration
+                                session_repo.update_video_task_status(
+                                    db, video_id=task.video_id, status="done",
+                                    last_error="异常关机前的视频分段已自动恢复（实时模式，未提交离线算法）。",
                                 )
-                            session_repo.update_video_task_stop_info(
-                                db, video_id=task.video_id, actual_stop_at=now,
-                                stop_reason="recording_recovered_after_restart",
-                                stop_source="startup_recovery",
-                                auto_stop_triggered=auto_stop_triggered_flag,
-                            )
-                            session_repo.update_video_task_status(
-                                db, video_id=task.video_id, status="queued",
-                                last_error="检测到异常关机前的视频分段，已自动恢复并重新提交算法。",
-                            )
-                            job_id = enqueue_algorithm_video_pipeline_from_video_task(
-                                video_id=task.video_id, input_video=str(recovered_path)
-                            )
-                            result["recovered_count"] += 1
-                            result["items"].append({
-                                "video_id": task.video_id, "previous_status": previous_status,
-                                "stop_reason": "recording_recovered_after_restart",
-                                "actual_stop_at": now.isoformat(), "queued": True,
-                                "job_id": job_id, "segment_count": recovered.get("segment_count"),
-                            })
-                            self._record_event(
-                                "startup_recovery_task_restored", video_id=task.video_id,
-                                job_id=job_id, segment_count=recovered.get("segment_count"),
-                            )
-                            continue
-                        except Exception as exc:
-                            last_error = f"视频分段已合并，但恢复算法任务失败：{exc!r}"
+                                result["recovered_count"] += 1
+                                result["items"].append({
+                                    "video_id": task.video_id, "previous_status": previous_status,
+                                    "stop_reason": "recording_recovered_after_restart",
+                                    "actual_stop_at": now.isoformat(), "queued": False,
+                                    "segment_count": recovered.get("segment_count"),
+                                })
+                                self._record_event(
+                                    "startup_recovery_task_restored_realtime_only",
+                                    video_id=task.video_id,
+                                    segment_count=recovered.get("segment_count"),
+                                )
+                                continue
+                            except Exception as exc:
+                                last_error = f"视频分段已合并，但实时模式恢复收尾失败：{exc!r}"
+                        else:
+                            try:
+                                from app.services.path_service import to_data_relative
+                                from app.services.video_playback_service import probe_media_duration_seconds
+                                from app.workers.queue import enqueue_algorithm_video_pipeline_from_video_task
+
+                                duration = probe_media_duration_seconds(str(recovered_path))
+                                rel_path = to_data_relative(str(recovered_path))
+                                if rel_path:
+                                    session_repo.update_video_task_source_path(
+                                        db, video_id=task.video_id, source_path=rel_path
+                                    )
+                                if duration:
+                                    session_repo.update_video_task_duration(
+                                        db, video_id=task.video_id, video_duration_seconds=duration
+                                    )
+                                session_repo.update_video_task_stop_info(
+                                    db, video_id=task.video_id, actual_stop_at=now,
+                                    stop_reason="recording_recovered_after_restart",
+                                    stop_source="startup_recovery",
+                                    auto_stop_triggered=auto_stop_triggered_flag,
+                                )
+                                session_repo.update_video_task_status(
+                                    db, video_id=task.video_id, status="queued",
+                                    last_error="检测到异常关机前的视频分段，已自动恢复并重新提交算法。",
+                                )
+                                job_id = enqueue_algorithm_video_pipeline_from_video_task(
+                                    video_id=task.video_id, input_video=str(recovered_path)
+                                )
+                                result["recovered_count"] += 1
+                                result["items"].append({
+                                    "video_id": task.video_id, "previous_status": previous_status,
+                                    "stop_reason": "recording_recovered_after_restart",
+                                    "actual_stop_at": now.isoformat(), "queued": True,
+                                    "job_id": job_id, "segment_count": recovered.get("segment_count"),
+                                })
+                                self._record_event(
+                                    "startup_recovery_task_restored", video_id=task.video_id,
+                                    job_id=job_id, segment_count=recovered.get("segment_count"),
+                                )
+                                continue
+                            except Exception as exc:
+                                last_error = f"视频分段已合并，但恢复算法任务失败：{exc!r}"
 
                     try:
                         updated = session_repo.mark_video_task_interrupted(

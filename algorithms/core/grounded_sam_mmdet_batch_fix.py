@@ -208,7 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--box_threshold",
         dest="model_threshold",
         type=float,
-        default=0.5,
+        default=0.7,
         help="RF-DETR segmentation prediction threshold",
     )
     parser.add_argument(
@@ -541,8 +541,6 @@ class TensorRTRFDETRSegMedium:
     ) -> None:
         self.checkpoint = Path(checkpoint)
         self.batch_size = int(batch_size)
-        if self.batch_size != BATCH_SIZE:
-            raise ValueError(f"This script is configured for batch={BATCH_SIZE}, got {self.batch_size}.")
         self.class_names = ["fish"]
         self.device = torch.device("cuda:0")
 
@@ -608,11 +606,9 @@ class TensorRTRFDETRSegMedium:
         runtime_input_shape = list(engine_input_shape)
         if runtime_input_shape[0] == -1:
             runtime_input_shape[0] = self.batch_size
-        elif runtime_input_shape[0] != self.batch_size:
-            raise RuntimeError(
-                f"This script requires batch={self.batch_size}, but the TensorRT "
-                f"engine input batch is {runtime_input_shape[0]}."
-            )
+        else:
+            # 引擎固定 batch：以引擎实际 batch 为准，忽略调用方传入的 batch_size
+            self.batch_size = int(runtime_input_shape[0])
 
         if runtime_input_shape[1] not in (3, -1):
             raise RuntimeError(
@@ -970,7 +966,7 @@ class TensorRTRFDETRSegMedium:
     def predict_batch(
         self,
         images_rgb: list[np.ndarray],
-        threshold: float = 0.5,
+        threshold: float = 0.7,
     ) -> list[sv.Detections]:
         """Run one TensorRT batch and return full-resolution masks in source order."""
         actual_batch_size = len(images_rgb)
@@ -3118,6 +3114,26 @@ def main(argv: Iterable[str] | None = None) -> int:
     )
     print(f"stage_sum        : {steady_total_mean:.3f} ms/image")
     print(f"stage_sum_speed  : {steady_fps:.2f} images/s")
+    print("==== per-stage steady-state timing (ms/image, mean/median/p95) ====")
+    for name in (
+        "image_read_ms",
+        "preprocess_ms",
+        "inference_ms",
+        "tracking_ms",
+        "visualization_ms",
+        "first_seen_write_ms",
+        "video_write_ms",
+        "image_write_ms",
+        "preview_ms",
+        "total_ms",
+    ):
+        m = metrics_steady_state.get(name)
+        if not m:
+            continue
+        print(
+            f"  {name:20s} mean={m['mean']:.2f} median={m['median']:.2f} "
+            f"p95={m['p95']:.2f} (n={m['count']})"
+        )
     return 0
 
 

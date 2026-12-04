@@ -64,8 +64,18 @@ CORS_ALLOWED_ORIGINS="${CORS_ALLOWED_ORIGINS:-http://127.0.0.1:${FRONTEND_PORT},
 UPGRADE_MANAGER_PORT="${UPGRADE_MANAGER_PORT:-8012}"
 UPGRADE_MANAGER_ALLOWED_ORIGINS="${UPGRADE_MANAGER_ALLOWED_ORIGINS:-http://127.0.0.1:${FRONTEND_PORT},http://localhost:${FRONTEND_PORT}}"
 
-DATABASE_URL="${DATABASE_URL:-postgresql://fish:fish@127.0.0.1:5432/fishdb}"
+DATABASE_URL="${DATABASE_URL:-postgresql://fishuser:fishpassword123@127.0.0.1:5432/fish_quality}"
 REDIS_URL="${REDIS_URL:-redis://127.0.0.1:6379/0}"
+
+# 云端实时推理服务（cloud_inference，默认 8100）。
+# 实时链路「录制 → 逐帧推理 → 大屏标注帧」依赖此服务；关闭则大屏只显示原始摄像头画面。
+FISH_CLOUD_INFERENCE_ENABLED="${FISH_CLOUD_INFERENCE_ENABLED:-1}"
+CLOUD_INFERENCE_HOST="${CLOUD_INFERENCE_HOST:-0.0.0.0}"
+CLOUD_INFERENCE_PORT="${CLOUD_INFERENCE_PORT:-8100}"
+CLOUD_INFERENCE_ADMIN_API_KEY="${CLOUD_INFERENCE_ADMIN_API_KEY:-dev-admin-key}"
+CLOUD_INFERENCE_DATABASE_URL="${CLOUD_INFERENCE_DATABASE_URL:-$DATABASE_URL}"
+CLOUD_INFERENCE_REDIS_URL="${CLOUD_INFERENCE_REDIS_URL:-redis://127.0.0.1:6379/1}"
+CLOUD_INFERENCE_DEVICE="${CLOUD_INFERENCE_DEVICE:-cuda}"
 
 # 树莓派服务地址。
 FISH_PI_BASE_URL="${FISH_PI_BASE_URL:-http://raspberrypi.local:9000}"
@@ -85,6 +95,14 @@ FISH_CAMERA_NETWORK_INTERFACE="${FISH_CAMERA_NETWORK_INTERFACE:-enp3s0}"
 FISH_CAMERA_READ_URL="${FISH_CAMERA_READ_URL:-rtmp://127.0.0.1:1935/fish_camera}"
 FISH_CAMERA_RECONNECT_GRACE_SECONDS="${FISH_CAMERA_RECONNECT_GRACE_SECONDS:-180}"
 FISH_CAMERA_RECONNECT_REQUEST_INTERVAL_SECONDS="${FISH_CAMERA_RECONNECT_REQUEST_INTERVAL_SECONDS:-10}"
+
+# 实时推理链路（旁路推帧到 cloud_inference）。
+# 默认开启实时（配合离线默认关闭 FISH_OFFLINE_PIPELINE_ENABLED）。
+FISH_REALTIME_INFERENCE_ENABLED="${FISH_REALTIME_INFERENCE_ENABLED:-1}"
+FISH_REALTIME_REDIS_URL="${FISH_REALTIME_REDIS_URL:-redis://127.0.0.1:6379/1}"
+FISH_REALTIME_REDIS_PREFIX="${FISH_REALTIME_REDIS_PREFIX:-cloud_inference}"
+FISH_REALTIME_STREAM="${FISH_REALTIME_STREAM:-frames}"
+FISH_REALTIME_PUBLISH_FPS="${FISH_REALTIME_PUBLISH_FPS:-5}"
 
 
 # ----------------------------------------------------------------------
@@ -108,12 +126,14 @@ WORKER_PID_FILE="$RUNTIME_DIR/rq-worker.pid"
 BACKEND_PID_FILE="$RUNTIME_DIR/backend.pid"
 FRONTEND_PID_FILE="$RUNTIME_DIR/frontend.pid"
 UPGRADE_MANAGER_PID_FILE="$RUNTIME_DIR/upgrade-manager.pid"
+CLOUD_INFERENCE_PID_FILE="$RUNTIME_DIR/cloud-inference.pid"
 
 MEDIAMTX_LOG="$LOG_DIR/mediamtx.log"
 WORKER_LOG="$LOG_DIR/rq-worker.log"
 BACKEND_LOG="$LOG_DIR/backend.log"
 FRONTEND_LOG="$LOG_DIR/frontend.log"
 UPGRADE_MANAGER_LOG="$LOG_DIR/upgrade-manager.log"
+CLOUD_INFERENCE_LOG="$LOG_DIR/cloud-inference.log"
 
 mkdir -p "$RUNTIME_DIR" "$LOG_DIR"
 
@@ -246,7 +266,19 @@ export FISH_CAMERA_NETWORK_INTERFACE
 export FISH_CAMERA_READ_URL
 export FISH_CAMERA_RECONNECT_GRACE_SECONDS
 export FISH_CAMERA_RECONNECT_REQUEST_INTERVAL_SECONDS
+export FISH_REALTIME_INFERENCE_ENABLED
+export FISH_REALTIME_REDIS_URL
+export FISH_REALTIME_REDIS_PREFIX
+export FISH_REALTIME_STREAM
+export FISH_REALTIME_PUBLISH_FPS
 export FISH_PI_HOST FISH_PI_PORT FISH_PI_BASE_URL
+export CLOUD_INFERENCE_HOST
+export CLOUD_INFERENCE_PORT
+export CLOUD_INFERENCE_ADMIN_API_KEY
+export CLOUD_INFERENCE_DATABASE_URL
+export CLOUD_INFERENCE_REDIS_URL
+export CLOUD_INFERENCE_DEVICE
+export FISH_CLOUD_INFERENCE_ENABLED
 export VITE_API_PROXY_TARGET
 export CORS_ALLOWED_ORIGINS
 export UPGRADE_MANAGER_PORT
@@ -615,7 +647,40 @@ fi
 
 
 # ----------------------------------------------------------------------
-# 17. 启动 FastAPI 后端
+# 17. 启动云端实时推理服务（cloud_inference）
+#
+# 实时链路「录制 → 逐帧推理 → 大屏标注帧」依赖此服务。
+# 关闭方式：FISH_CLOUD_INFERENCE_ENABLED=0 ./start_dev.sh
+# ----------------------------------------------------------------------
+
+is_truthy() {
+    case "$1" in
+        1|true|yes|on|TRUE|YES|ON) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+if ! is_truthy "$FISH_CLOUD_INFERENCE_ENABLED"; then
+    echo "[INFO] cloud_inference 已禁用（FISH_CLOUD_INFERENCE_ENABLED=$FISH_CLOUD_INFERENCE_ENABLED）。"
+    echo "[INFO] 大屏将只显示原始摄像头画面，不叠加算法检测框。"
+elif port_is_listening "$CLOUD_INFERENCE_PORT"; then
+    echo "[INFO] cloud_inference 已监听端口 $CLOUD_INFERENCE_PORT，复用现有实例。"
+else
+    start_detached_process \
+        "cloud_inference" \
+        "$PROJECT_DIR" \
+        "$CLOUD_INFERENCE_LOG" \
+        "$CLOUD_INFERENCE_PID_FILE" \
+        "$PY" \
+        -m uvicorn \
+        cloud_inference.app.main:app \
+        --host "$CLOUD_INFERENCE_HOST" \
+        --port "$CLOUD_INFERENCE_PORT"
+fi
+
+
+# ----------------------------------------------------------------------
+# 18. 启动 FastAPI 后端
 # ----------------------------------------------------------------------
 
 if port_is_listening "$BACKEND_PORT"; then
@@ -636,7 +701,7 @@ fi
 
 
 # ----------------------------------------------------------------------
-# 18. 等待后端健康检查
+# 19. 等待后端健康检查
 # ----------------------------------------------------------------------
 
 wait_for_backend() {
@@ -676,7 +741,7 @@ wait_for_backend
 
 
 # ----------------------------------------------------------------------
-# 19. 启动 Vite 前端开发服务器
+# 20. 启动 Vite 前端开发服务器
 #
 # 必须使用 full 环境中的 npm。
 # PATH 也已经将 full/bin 放在最前，因此 npm 内部调用的是 Node.js 20。
@@ -700,7 +765,7 @@ fi
 
 
 # ----------------------------------------------------------------------
-# 20. 输出启动结果
+# 21. 输出启动结果
 # ----------------------------------------------------------------------
 
 echo
@@ -712,6 +777,13 @@ echo "  http://127.0.0.1:$FRONTEND_PORT"
 echo
 echo "后端接口文档："
 echo "  http://127.0.0.1:$BACKEND_PORT/docs"
+echo
+echo "云端实时推理服务（cloud_inference）："
+if ! is_truthy "$FISH_CLOUD_INFERENCE_ENABLED"; then
+    echo "  （已禁用）"
+else
+    echo "  http://127.0.0.1:$CLOUD_INFERENCE_PORT/docs"
+fi
 echo
 echo "MediaMTX："
 echo "  RTMP    rtmp://127.0.0.1:1935/fish_camera"
@@ -733,4 +805,8 @@ echo "  tail -f \"$WORKER_LOG\""
 echo
 echo "查看 MediaMTX 日志："
 echo "  tail -f \"$MEDIAMTX_LOG\""
+if is_truthy "$FISH_CLOUD_INFERENCE_ENABLED"; then
+    echo "查看 cloud_inference 日志："
+    echo "  tail -f \"$CLOUD_INFERENCE_LOG\""
+fi
 echo "======================================================================"

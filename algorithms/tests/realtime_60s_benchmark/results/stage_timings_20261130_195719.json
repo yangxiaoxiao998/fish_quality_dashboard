@@ -1,0 +1,73 @@
+{
+  "wall_seconds": 28.169,
+  "return_code": 0,
+  "video_id": "20261130_0001",
+  "input_video": "/home/dsl/code/B_fish_quality_dashboard/algorithms/tests/realtime_60s_benchmark/input_60s_5fps.mp4",
+  "video_fps": 5,
+  "device": "cuda",
+  "box_threshold": 0.7,
+  "status": "done",
+  "elapsed_seconds": 27.0,
+  "stage_timings": {
+    "calibrate": {
+      "status": "done",
+      "started_at": "2026-11-30T19:57:19+08:00",
+      "finished_at": "2026-11-30T19:57:19+08:00",
+      "elapsed_seconds": 0.0
+    },
+    "video_to_frames": {
+      "status": "done",
+      "started_at": "2026-11-30T19:57:19+08:00",
+      "finished_at": "2026-11-30T19:57:22+08:00",
+      "elapsed_seconds": 3.0
+    },
+    "adjust_batch": {
+      "status": "done",
+      "started_at": "2026-11-30T19:57:22+08:00",
+      "finished_at": "2026-11-30T19:57:26+08:00",
+      "elapsed_seconds": 4.0
+    },
+    "grounded_sam": {
+      "status": "done",
+      "started_at": "2026-11-30T19:57:26+08:00",
+      "finished_at": "2026-11-30T19:57:37+08:00",
+      "elapsed_seconds": 11.0
+    },
+    "filter_complete_fish": {
+      "status": "done",
+      "started_at": "2026-11-30T19:57:37+08:00",
+      "finished_at": "2026-11-30T19:57:42+08:00",
+      "elapsed_seconds": 5.0
+    },
+    "fish_condition": {
+      "status": "done",
+      "started_at": "2026-11-30T19:57:42+08:00",
+      "finished_at": "2026-11-30T19:57:46+08:00",
+      "elapsed_seconds": 4.0
+    },
+    "arched_back": {
+      "status": "done",
+      "started_at": "2026-11-30T19:57:46+08:00",
+      "finished_at": "2026-11-30T19:57:46+08:00",
+      "elapsed_seconds": 0.0
+    },
+    "publish_results": {
+      "status": "done",
+      "started_at": "2026-11-30T19:57:46+08:00",
+      "finished_at": "2026-11-30T19:57:46+08:00",
+      "elapsed_seconds": 0.0
+    }
+  },
+  "completed_stages": [
+    "calibrate",
+    "video_to_frames",
+    "adjust_batch",
+    "grounded_sam",
+    "filter_complete_fish",
+    "fish_condition",
+    "arched_back",
+    "publish_results"
+  ],
+  "failed_stage": "",
+  "error_message": ""
+}

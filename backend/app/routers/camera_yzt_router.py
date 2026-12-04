@@ -119,6 +119,7 @@ class StreamStatusResponse(BaseModel):
     pi_mac_changed: Optional[bool] = None
     storage: Optional[dict] = None
     recording_segments: Optional[dict] = None
+    realtime_publisher: Optional[dict] = None
 
 
 class StopStreamResponse(BaseModel):
