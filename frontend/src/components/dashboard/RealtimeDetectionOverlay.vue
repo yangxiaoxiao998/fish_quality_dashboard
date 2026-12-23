@@ -37,6 +37,8 @@ let latestFish: FishBox[] = []
 let frameW = 0
 let frameH = 0
 let lastUpdate = 0
+// 去重：只接受比当前已显示更新的 frame_id，避免多 WS 连接/乱序导致旧帧倒带
+let lastFrameId = -1
 
 function buildWsUrl(): string {
   const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
@@ -46,20 +48,27 @@ function buildWsUrl(): string {
 
 function connect() {
   if (!props.enabled) return
+  let socket: WebSocket
   try {
-    ws = new WebSocket(buildWsUrl())
+    socket = new WebSocket(buildWsUrl())
   } catch {
     return
   }
-  ws.onclose = () => {
+  ws = socket
+  socket.onclose = () => {
+    if (ws !== socket) return
     if (!closedByUs) scheduleReconnect()
   }
-  ws.onmessage = (ev) => {
+  socket.onmessage = (ev) => {
+    if (ws !== socket) return
     try {
       const msg = JSON.parse(ev.data)
       if (msg.type !== 'result' || !msg.data) return
       const d = msg.data
       if (props.sessionId && d.session_id !== props.sessionId) return
+      const frameId = Number(d.frame_id)
+      if (!Number.isNaN(frameId) && frameId <= lastFrameId) return
+      lastFrameId = frameId
       const p = d.prediction || {}
       if (Array.isArray(p.fish)) {
         latestFish = p.fish
@@ -172,6 +181,7 @@ watch(
     latestFish = []
     frameW = 0
     frameH = 0
+    lastFrameId = -1
     disconnect()
     closedByUs = false
     connect()

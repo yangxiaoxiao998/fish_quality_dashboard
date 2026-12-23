@@ -2,16 +2,28 @@
   <div class="dashboard-viewport">
     <div class="dashboard-fixed">
   <div class="dashboard-background">
-    <Layout>
+    <Layout reverse>
       <!-- 左侧区域：4个ECharts图表 (20%) -->
       <template #left>
         <LayoutPanel
-          :title="isResultMode ? '视频检测统计' : '数据统计'"
+          :title="isResultMode ? '视频检测统计' : (isCameraLive ? '实时数据统计' : '数据统计')"
           class="left-panel-wrapper"
         >
           <div class="left-panel">
+            <!-- 实时录制态：统计图跟随当前视频实时刷新，不显示时间范围选择器 -->
+            <div v-if="!isResultMode && isCameraLive" class="time-range-bar live-mode-bar">
+              <div class="live-mode-meta">
+                <div class="live-mode-title">
+                  <span class="live-dot"></span>实时统计
+                  <code>{{ currentVideoId || '--' }}</code>
+                </div>
+                <div class="live-mode-desc">
+                  实时拍摄中，体长/体重/肥满度等指标随检测结果自动更新。
+                </div>
+              </div>
+            </div>
             <!-- 非 result 模式才显示时间范围选择器 -->
-            <div v-if="!isResultMode" class="time-range-bar">
+            <div v-else-if="!isResultMode" class="time-range-bar">
               <div class="range-buttons">
                 <button
                   v-for="opt in RANGE_OPTIONS"
@@ -819,7 +831,7 @@
                 v-model="fishQueryDate"
                 value-format="YYYY-MM-DD"
                 allow-clear
-                :disabled="isResultMode"
+                :disabled="isResultMode || isCameraLive"
                 style="flex:1"
                 @change="onFishQueryDateChange"
               />
@@ -832,7 +844,7 @@
                 allow-clear
                 allow-search
                 filter-option
-                :disabled="isResultMode"
+                :disabled="isResultMode || isCameraLive"
                 style="flex:1"
                 @change="onFishQueryVideoChange"
               >
@@ -869,43 +881,28 @@
                 @load="onDashboardFishImageLoad"
               />
               <div v-else class="fish-image-empty">
-                请选择鱼 ID 查看鱼体图像
+                {{ isCameraLive ? '等待检测到鱼…' : '请选择鱼 ID 查看鱼体图像' }}
+              </div>
+              <!-- 品质等级圆环：当前仅按体长判定（0-15 良 / 15.1-30 中 / 30.1+ 优） -->
+              <div
+                v-if="selectedDashboardFishGrade"
+                class="fish-quality-ring"
+                :class="`grade-${selectedDashboardFishGradeKey}`"
+                :title="`体长 ${fmt(selectedDashboardFishLength, 2)} cm`"
+              >
+                <span class="ring-text">{{ selectedDashboardFishGrade }}</span>
               </div>
             </div>
           </section>
 
           <section class="chart-card fish-metrics-card">
-            <div class="card-title">鱼品质指标检测结果</div>
-            <!--
-              优先级：
-                1. 实时摄像头录制中：显示提示，不显示旧鱼指标（避免与 result mode 残留混淆）
-                2. 选中鱼：显示鱼指标
-                3. 否则：empty 提示
-            -->
-            <div
-              v-if="isCameraLive || cameraState === 'starting' || cameraState === 'running'"
-              class="fish-metrics-camera-notice"
-            >
-              <i class="fa-solid fa-circle-info"></i>
-              <div class="notice-text">
-                <div class="notice-title">实时摄像头录制中</div>
-                <div class="notice-desc">
-                  {{
-                    timedRecording
-                      ? '本次定时录制进行中，画面已实时推理并叠加检测结果。'
-                      : '本次录制进行中，画面已实时推理并叠加检测结果。'
-                  }}
-                  鱼体指标实时更新，停止后可到「视频历史记录」查看与生成报表。
-                </div>
-              </div>
+            <div class="card-title">
+              鱼品质指标检测结果
+              <span v-if="isCameraLive && !fishQueryFishId" class="carousel-badge">轮播中</span>
             </div>
-            <!-- 云端实时推理结果（录制中逐帧推送，旁路展示） -->
-            <RealtimeInferencePanel
-              v-if="isCameraLive || cameraState === 'starting' || cameraState === 'running'"
-              :session-id="currentVideoId"
-              class="realtime-inference-panel-wrap"
-            />
-            <div v-else-if="selectedDashboardFish" class="fish-metrics-grid">
+            <!-- 录制中：按队列轮播，每秒切换一条鱼（图像 + 指标）；
+                 输入鱼 ID 搜索后固定显示该鱼，清空后从最近的鱼继续轮播。 -->
+            <div v-if="selectedDashboardFish" class="fish-metrics-grid">
               <div class="metric-row">
                 <span class="metric-label">视频编号</span>
                 <span class="metric-value">{{ fishQueryVideoId || '--' }}</span>
@@ -943,6 +940,15 @@
                 <span class="metric-value damage">{{ selectedDashboardFishDamage }}<small>%</small></span>
               </div>
             </div>
+            <template v-else-if="isCameraLive || cameraState === 'starting' || cameraState === 'running'">
+              <div class="fish-metrics-empty">
+                {{
+                  isCameraLive
+                    ? (fishQueryFishId ? '未找到该鱼 ID 的检测结果' : '等待检测到鱼…')
+                    : '暂无数据'
+                }}
+              </div>
+            </template>
             <a-empty v-else description="请选择鱼 ID 查看检测结果" />
           </section>
         </div>
@@ -958,7 +964,6 @@
 import { ref, onMounted, onUnmounted, onErrorCaptured, computed, reactive, nextTick, watch } from 'vue'
 import Layout from '@/layout/Layout.vue'
 import { LayoutPanel } from '@/layout'
-import RealtimeInferencePanel from '@/components/dashboard/RealtimeInferencePanel.vue'
 import {
   useCameraJpegFramePolling,
   type CameraFrameState,
@@ -1231,10 +1236,14 @@ const calibrationStatusText = computed(() => {
 
 // 摄像头运行时配置（来源：CameraSettings 弹窗）
 // 默认不写死推流地址，由后端按主机局域网 IP 自动生成。
+// 分辨率必须与「视觉矫正」标定所用分辨率一致：标定抓拍读的是后端
+// camera_settings.json（当前 1980×1020），若这里写死 1920×1080，
+// 两种宽高比不同会让透视矩阵套不上实时画面，导致传送带偏移/裁剪不对齐。
+// 挂载后会从 /api/camera_yzt/settings 拉取真实设置覆盖这里的默认值。
 const cameraConfig = reactive({
   stream_url: '',
-  width: 1920,
-  height: 1080,
+  width: 1980,
+  height: 1020,
   // fps: 25,
   // width: 960,
   // height: 540,
@@ -1611,7 +1620,7 @@ const fishQueryFishOptions = computed(() => {
   })
 })
 
-const selectedDashboardFish = computed(() => {
+const searchedDashboardFish = computed(() => {
   const list = Array.isArray(fishQueryFishes.value) ? fishQueryFishes.value : []
   const id = String(fishQueryFishId.value || '')
   if (!id) return null
@@ -1620,6 +1629,140 @@ const selectedDashboardFish = computed(() => {
     return candidates.some((candidate) => String(candidate ?? '').trim() === id)
   }) || null
 })
+
+// 轮播队列：录制中每条检测到的鱼依次展示，按检测先后（frame_index / track_id）排序。
+// 显示顺序从旧到新，最新一条位于队尾。
+function _carouselSortKey(fish: any): number {
+  const fi = Number(fish?.frame_index)
+  if (Number.isFinite(fi)) return fi
+  const ti = Number(fish?.track_id)
+  if (Number.isFinite(ti)) return ti
+  return Number.MAX_SAFE_INTEGER
+}
+
+const carouselFishQueue = computed<any[]>(() => {
+  const list = Array.isArray(fishQueryFishes.value) ? fishQueryFishes.value : []
+  return list
+    .filter((f) => !!getDashboardFishOptionValue(f))
+    .slice()
+    .sort((a, b) => {
+      const d = _carouselSortKey(a) - _carouselSortKey(b)
+      if (d !== 0) return d
+      // frame_index 相同（同一批入库）时按 track_id 兜底，保证播放顺序稳定。
+      const ta = Number(a?.track_id)
+      const tb = Number(b?.track_id)
+      if (Number.isFinite(ta) && Number.isFinite(tb)) return ta - tb
+      return 0
+    })
+})
+
+const carouselPointer = ref(0)
+// 轮播是否已启用：录制开始后启用；停止后保持显示最后一条鱼，直到进入结果模式。
+const carouselEngaged = ref(false)
+
+const carouselFish = computed<any | null>(() => {
+  const queue = carouselFishQueue.value
+  if (!queue.length) return null
+  const idx = Math.min(Math.max(carouselPointer.value, 0), queue.length - 1)
+  return queue[idx] || null
+})
+
+// 搜索优先：输入鱼 ID 且命中时固定显示该鱼；未输入时按队列轮播（录制中启用）。
+const selectedDashboardFish = computed(() => {
+  if (String(fishQueryFishId.value || '').trim()) {
+    return searchedDashboardFish.value
+  }
+  if (carouselEngaged.value) {
+    return carouselFish.value
+  }
+  return null
+})
+
+// 轮播定时器：录制中未搜索时，每秒切成队列里的下一条鱼；
+// 队列追到最新一条后停止（不循环），没有新鱼就保持显示最后一条。
+const CAROUSEL_INTERVAL_MS = 1000
+let carouselTimer: number | null = null
+
+function advanceCarousel() {
+  // 搜索期间暂停轮播，避免指针在后台漂移。
+  if (String(fishQueryFishId.value || '').trim()) return
+  const queue = carouselFishQueue.value
+  if (queue.length === 0) return
+  if (carouselPointer.value < queue.length - 1) {
+    carouselPointer.value += 1
+  }
+}
+
+function startCarousel() {
+  if (carouselTimer) return
+  carouselTimer = window.setInterval(advanceCarousel, CAROUSEL_INTERVAL_MS)
+}
+
+function stopCarousel() {
+  if (carouselTimer) {
+    clearInterval(carouselTimer)
+    carouselTimer = null
+  }
+}
+
+// 队列从空到有鱼时从第一条开始逐条播放；
+// 新鱼进队后排在队尾，轮播到队尾后再自然衔接到新鱼。
+watch(
+  () => carouselFishQueue.value.length,
+  (len, prevLen) => {
+    if (len === 0) {
+      carouselPointer.value = 0
+      return
+    }
+    if (!prevLen) {
+      carouselPointer.value = 0
+      return
+    }
+    if (carouselPointer.value > len - 1) {
+      carouselPointer.value = len - 1
+    }
+  }
+)
+
+// 录制开始启用轮播；结束停止计时器但保留最后一条鱼显示。
+watch(
+  () => isCameraLive.value,
+  (live) => {
+    if (live) {
+      carouselEngaged.value = true
+      if (carouselFishQueue.value.length === 0) {
+        carouselPointer.value = 0
+      }
+      startCarousel()
+    } else {
+      stopCarousel()
+    }
+  },
+  { immediate: true }
+)
+
+// 进入结果模式时关闭轮播，避免自动展示某条鱼。
+watch(
+  () => isResultMode.value,
+  (resultMode) => {
+    if (resultMode) {
+      carouselEngaged.value = false
+      stopCarousel()
+    }
+  }
+)
+
+// 清空搜索框后：直接从距离当前时间最近的一条鱼重新开始轮播，
+// 而不是从输入 ID 之前轮播到的那条鱼继续。
+watch(
+  () => fishQueryFishId.value,
+  (v) => {
+    if (String(v || '').trim()) return
+    if (!isCameraLive.value) return
+    const queue = carouselFishQueue.value
+    carouselPointer.value = queue.length ? queue.length - 1 : 0
+  }
+)
 
 const selectedDashboardFishImageUrl = computed(() => {
   const f: any = selectedDashboardFish.value
@@ -1663,6 +1806,28 @@ const selectedDashboardFishDamage = computed(() => {
   if (r === null) return '--'
   return (r * 100).toFixed(2)
 })
+
+// 品质等级：当前仅按体长判定。
+// 0-15 良 / 15.1-30 中 / 30.1 以上 优。后续可在此扩展更多判定条件。
+type FishQualityGradeKey = 'good' | 'medium' | 'excellent'
+
+const selectedDashboardFishGradeInfo = computed<{
+  key: FishQualityGradeKey
+  text: string
+} | null>(() => {
+  const length = selectedDashboardFishLength.value
+  if (length === null) return null
+  if (length <= 15) return { key: 'good', text: '良' }
+  if (length <= 30) return { key: 'medium', text: '中' }
+  return { key: 'excellent', text: '优' }
+})
+
+const selectedDashboardFishGrade = computed(
+  () => selectedDashboardFishGradeInfo.value?.text || ''
+)
+const selectedDashboardFishGradeKey = computed<FishQualityGradeKey | ''>(
+  () => selectedDashboardFishGradeInfo.value?.key || ''
+)
 
 const dashboardFishImageStyle = ref<Record<string, string>>({})
 
@@ -2436,6 +2601,7 @@ function clearAllTimers() {
   if (taskPollTimer) { clearTimeout(taskPollTimer); taskPollTimer = null }
   if (cameraPollTimer) { clearTimeout(cameraPollTimer); cameraPollTimer = null }
   if (remainingTickTimer) { clearInterval(remainingTickTimer); remainingTickTimer = null }
+  stopCarousel()
   // 历史 apertureFrameTimer 变量已废弃（composable 接管）；保留 typeof 防御避免 TS 报错
   const legacyApertureTimer = (window as any).__legacyApertureFrameTimer
   if (legacyApertureTimer) {
@@ -2972,6 +3138,7 @@ function startCameraFramePolling() {
   ) {
     startSharedFramePolling()
     startRealtimeAnnotatedFrame()
+    startLiveDistributionPolling()
   }
 }
 
@@ -2988,6 +3155,7 @@ function stopCameraFramePolling() {
   )
   stopSharedFramePolling({ clearFrame: needClear })
   stopRealtimeAnnotatedFrame()
+  stopLiveDistributionPolling()
 }
 
 function onCameraFrameError() {
@@ -3000,6 +3168,24 @@ function handleCameraSettingsApplied(cfg: any) {
   if (cfg.width) cameraConfig.width = Number(cfg.width)
   if (cfg.height) cameraConfig.height = Number(cfg.height)
   if (cfg.fps) cameraConfig.fps = Number(cfg.fps)
+}
+
+// 从后端读取摄像头设置（与「视觉矫正」标定抓拍共用同一份 camera_settings.json），
+// 保证实时录制分辨率与标定一致。失败时保留当前默认值，不影响启动。
+async function loadCameraConfigFromSettings() {
+  try {
+    const resp = await http.get('/api/camera_yzt/settings')
+    const settings = (resp && resp.data) || {}
+    const w = Number(settings.width)
+    const h = Number(settings.height)
+    if (Number.isFinite(w) && w > 0) cameraConfig.width = w
+    if (Number.isFinite(h) && h > 0) cameraConfig.height = h
+    const fps = Number(settings.fps)
+    if (Number.isFinite(fps) && fps > 0) cameraConfig.fps = fps
+    if (settings.stream_url) cameraConfig.stream_url = String(settings.stream_url)
+  } catch (e) {
+    console.warn('[Dashboard] load camera settings failed:', e)
+  }
 }
 
 // 光圈设置入口。
@@ -3280,6 +3466,105 @@ async function loadDistribution() {
     renderCharts()
   } catch (e) {
     console.error('加载统计分布失败:', e)
+  }
+}
+
+// ---------- 实时录制：左侧统计面板跟随当前视频实时刷新 ----------
+// 录制过程中，实时链路会把每条鱼按 track_id 写入 fish 表；这里按 video_id
+// 拉取该视频的分布，让左侧「数据统计」面板同时体现本次拍摄的实时指标。
+let liveDistributionTimer: number | null = null
+
+function isLiveRecordingActive(): boolean {
+  return (
+    cameraStreamActive.value ||
+    cameraState.value === 'starting' ||
+    cameraState.value === 'running' ||
+    cameraState.value === 'reconnecting'
+  )
+}
+
+async function loadLiveDistribution() {
+  const videoId = String(currentVideoId.value || '').trim()
+  if (!videoId) return
+  try {
+    const resp = await http.get('/api/stats/distribution', {
+      params: { video_id: videoId },
+    })
+    // 避免异步返回时已切换视频 / 已停止录制造成覆盖。
+    if (String(currentVideoId.value || '').trim() !== videoId) return
+    const d = resp.data
+    chartData.length = d.length_distribution || []
+    chartData.weight = d.weight_distribution || []
+    chartData.condition = d.condition_distribution || []
+    chartData.ratio = d.length_weight_ratio || []
+    renderCharts()
+  } catch (e) {
+    console.error('加载实时统计分布失败:', e)
+  }
+}
+
+// 实时录制时：右栏「鱼 ID 检索」自动绑定到当前视频，并同步刷新该视频的
+// 鱼列表（实时链路会持续写入新 track_id），使录制中也能按鱼 ID 搜索查看指标/图像。
+async function syncLiveFishQuery() {
+  const videoId = String(currentVideoId.value || '').trim()
+  if (!videoId) return
+  if (isResultMode.value) return
+  // 只在该视频下检索：切换/初始化时对齐，避免用户看到别的视频的鱼。
+  if (String(fishQueryVideoId.value || '') !== videoId) {
+    fishQueryVideoId.value = videoId
+    // 切到新录制视频时先清空旧视频鱼列表，避免轮播短暂显示上一条视频的鱼。
+    fishQueryFishes.value = []
+    carouselPointer.value = 0
+  }
+  // 保证当前录制视频在下拉选项里可见（报表列表可能尚未收录录制中的视频）。
+  if (!fishQueryVideos.value.some((v) => String(v.video_id) === videoId)) {
+    fishQueryVideos.value = [
+      { video_id: videoId, status: 'recording', label: `${videoId}（录制中）` },
+      ...fishQueryVideos.value,
+    ]
+  }
+  try {
+    const resp = await http.get(
+      `/api/algorithm/videos/${encodeURIComponent(videoId)}/result`,
+    )
+    // 异步返回时若已切视频/已退出录制，丢弃本次结果。
+    if (String(currentVideoId.value || '').trim() !== videoId) return
+    const payload: any = resp.data?.data || resp.data || {}
+    const fish = payload.fish || payload.fishes || []
+    fishQueryFishes.value = Array.isArray(fish) ? fish : []
+    // 注意：不再自动清空用户输入的鱼 ID。录制中输入的目标鱼可能尚未入库，
+    // 清空输入会打断检索；这里保留输入，待轮询拉到该鱼后自动显示。
+  } catch (e) {
+    console.warn('[live fish query] refresh failed:', e)
+  }
+}
+
+function startLiveDistributionPolling() {
+  if (liveDistributionTimer) return
+  if (!isLiveRecordingActive()) return
+  // 立即刷一次，避免等一个轮询周期才有数据。
+  loadLiveDistribution()
+  syncLiveFishQuery()
+  // 鱼列表 1s 刷新一次，支撑"每秒一条鱼"的轮播节奏；
+  // 分布图较重，单独 3s 刷新，避免每秒打满慢查询。
+  let distributionTick = 0
+  liveDistributionTimer = window.setInterval(() => {
+    if (!isLiveRecordingActive()) {
+      stopLiveDistributionPolling()
+      return
+    }
+    syncLiveFishQuery()
+    distributionTick += 1
+    if (distributionTick % 3 === 0) {
+      loadLiveDistribution()
+    }
+  }, 1000)
+}
+
+function stopLiveDistributionPolling() {
+  if (liveDistributionTimer) {
+    clearInterval(liveDistributionTimer)
+    liveDistributionTimer = null
   }
 }
 
@@ -3745,6 +4030,9 @@ onMounted(async () => {
     console.error('[Dashboard onMounted init charts]', e)
   }
   try { restoreFromLocalStorage() } catch (e) { console.error('[Dashboard onMounted restore local]', e) }
+  // 先加载摄像头设置，确保实时录制分辨率与视觉矫正标定分辨率一致，
+  // 否则透视矩阵套在错误分辨率上会让传送带偏移、裁剪左右不对齐。
+  try { await loadCameraConfigFromSettings() } catch (e) { console.error('[Dashboard onMounted load camera settings]', e) }
   try { restoreCameraState() } catch (e) { console.error('[Dashboard onMounted restore camera]', e) }
   // 摄像头未启动时，从 store/video 接管（历史跳转等）
   if (!cameraStreamActive.value) {
@@ -3927,6 +4215,48 @@ onUnmounted(() => {
     border: 1px solid rgb(0, 168, 232, 30%);
     border-radius: 10px;
     margin-bottom: 10px;
+  }
+  .live-mode-bar {
+    padding: 10px 14px;
+    background: rgb(26, 26, 46, 70%);
+    border: 1px solid rgb(0, 168, 232, 30%);
+    border-radius: 10px;
+    margin-bottom: 10px;
+  }
+  .live-mode-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    color: rgb(255, 255, 255, 85%);
+  }
+  .live-mode-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    color: #00a8e8;
+  }
+  .live-mode-title code {
+    color: #7dd3fc;
+    font-family: SarasaMonoSC, monospace;
+    font-weight: 400;
+  }
+  .live-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #00a8e8;
+    box-shadow: 0 0 6px #00a8e8;
+    animation: live-pulse 1.2s ease-in-out infinite;
+  }
+  .live-mode-desc {
+    color: rgb(255, 255, 255, 60%);
+    font-size: 12px;
+  }
+
+  @keyframes live-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
   }
   .result-mode-meta {
     display: flex;
@@ -4600,6 +4930,56 @@ onUnmounted(() => {
   max-width: 100%;
   min-width: 0;
   box-sizing: border-box;
+  background-color: rgb(8 26 52 / 92%);
+  border-color: rgb(47 123 255 / 40%);
+  border-radius: 6px;
+  color: #fff;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+.query-row :deep(.arco-input-wrapper:not(.arco-input-disabled):hover),
+.query-row :deep(.arco-select-view:not(.arco-select-view-disabled):hover),
+.query-row :deep(.arco-picker:not(.arco-picker-disabled):hover) {
+  background-color: rgb(12 36 70 / 95%);
+  border-color: rgb(0 212 230 / 60%);
+}
+.query-row :deep(.arco-input-wrapper.arco-input-focus),
+.query-row :deep(.arco-select-view-focus),
+.query-row :deep(.arco-picker-focused) {
+  background-color: rgb(12 36 70 / 96%);
+  border-color: #00d4e6;
+  box-shadow: 0 0 0 2px rgb(0 212 230 / 15%);
+}
+.query-row :deep(.arco-input),
+.query-row :deep(.arco-select-view-value),
+.query-row :deep(.arco-select-view-input),
+.query-row :deep(.arco-picker input) {
+  color: #fff;
+  background-color: transparent;
+}
+.query-row :deep(.arco-input::placeholder),
+.query-row :deep(.arco-select-view-input::placeholder),
+.query-row :deep(.arco-picker input::placeholder) {
+  color: rgb(255 255 255 / 55%);
+}
+.query-row :deep(.arco-select-view-suffix .arco-icon),
+.query-row :deep(.arco-picker-suffix .arco-icon),
+.query-row :deep(.arco-input-group-suffix .arco-icon) {
+  color: rgb(255 255 255 / 75%);
+}
+.query-row :deep(.arco-select-view-disabled),
+.query-row :deep(.arco-picker-disabled),
+.query-row :deep(.arco-input-wrapper.arco-input-disabled) {
+  background-color: rgb(8 26 52 / 70%);
+  border-color: rgb(47 123 255 / 22%);
+  color: rgb(255 255 255 / 70%);
+  cursor: not-allowed;
+}
+.query-row :deep(.arco-select-view-disabled .arco-select-view-value),
+.query-row :deep(.arco-select-view-disabled .arco-select-view-input),
+.query-row :deep(.arco-picker-disabled input),
+.query-row :deep(.arco-picker-disabled .arco-picker-suffix .arco-icon),
+.query-row :deep(.arco-select-view-disabled .arco-select-view-suffix .arco-icon) {
+  color: rgb(255 255 255 / 70%);
 }
 .fish-image-card {
   display: flex;
@@ -4608,6 +4988,7 @@ onUnmounted(() => {
   min-height: 0;
 }
 .dashboard-fish-image-box {
+  position: relative;
   width: 100%;
   max-width: 100%;
   min-width: 0;
@@ -4633,43 +5014,65 @@ onUnmounted(() => {
   text-align: center;
   padding: 24px 12px;
 }
+
+/* 品质等级圆环：浮在鱼体图像右上角 */
+.fish-quality-ring {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 3px solid currentcolor;
+  background: rgb(6 18 38 / 80%);
+  box-shadow: 0 4px 14px rgb(0 0 0 / 45%);
+  z-index: 2;
+  pointer-events: none;
+  .ring-text {
+    font-size: 26px;
+    font-weight: 700;
+    line-height: 1;
+    color: inherit;
+    text-shadow: 0 0 8px currentcolor;
+  }
+  &.grade-good {
+    color: #4ade80;
+  }
+  &.grade-medium {
+    color: #fbbf24;
+  }
+  &.grade-excellent {
+    color: #38bdf8;
+  }
+}
 .fish-metrics-card {
   min-width: 0;
   min-height: 0;
   overflow: auto;
 }
-.fish-metrics-camera-notice {
+.fish-metrics-card .card-title {
   display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 14px;
-  border-radius: 8px;
-  background: rgb(0 168 232 / 10%);
-  border: 1px solid rgb(0 168 232 / 25%);
-  color: rgb(255 255 255 / 85%);
-  i {
-    flex: 0 0 auto;
-    color: #00a8e8;
-    font-size: 18px;
-    line-height: 1.4;
-  }
-  .notice-text {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .notice-title {
-    font-size: 14px;
-    font-weight: 600;
-    color: #00f5d4;
-  }
-  .notice-desc {
-    font-size: 12px;
-    line-height: 1.6;
-    color: rgb(255 255 255 / 70%);
-  }
+  align-items: center;
+  gap: 8px;
+}
+.carousel-badge {
+  font-size: 11px;
+  font-weight: 500;
+  color: #00f5d4;
+  border: 1px solid rgb(0 245 212 / 45%);
+  background: rgb(0 245 212 / 10%);
+  border-radius: 999px;
+  padding: 0 8px;
+  line-height: 18px;
+}
+.fish-metrics-empty {
+  color: rgb(255 255 255 / 55%);
+  font-size: 13px;
+  text-align: center;
+  padding: 24px 12px;
 }
 .fish-metrics-grid {
   width: 100%;

@@ -1,8 +1,9 @@
 """RF-DETR 检测适配器。
 
 底层复用 ``algorithms.core.grounded_sam_mmdet_batch_fix.TensorRTRFDETRSegMedium``，
-使用真实权重 ``algorithms/pth/output_onnx_dynamic/rfdetr-seg-medium-b4-fp16.engine``
-（TensorRT 10.8 / RTX 5060 Ti 构建，固定 batch=4，接受 1..4 并内部补齐）。
+默认权重 ``algorithms/pth/output_onnx_dynamic/rfdetr-seg-medium-b4-int8_fp16.engine``
+（TensorRT 10.8 / RTX 5060 Ti 构建，固定 batch=4，接受 1..4 并内部补齐；
+可用 ``CLOUD_INFERENCE_RFDETR_ENGINE`` 切回 ``*-b4-fp16.engine``）。
 
 输出每个样本的检测框 + 掩码 + 置信度，供实时编排裁鱼、测量、跟踪。
 """
@@ -19,7 +20,10 @@ from cloud_inference.app.engine.adapters.base import BatchItem, ModelAdapter
 
 class RFDetrDetectAdapter(ModelAdapter):
     name = "rfdetr_detect"
-    description = "RF-DETR 鱼体检测+分割（TensorRT，固定 batch=4），权重 rfdetr-seg-medium-b4-fp16.engine"
+    description = (
+        "RF-DETR 鱼体检测+分割（TensorRT INT8+FP16，固定 batch=4），"
+        "权重 rfdetr-seg-medium-b4-int8_fp16.engine"
+    )
     estimated_gpu_mb = 2500
 
     def load(self, device: str) -> None:

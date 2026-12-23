@@ -3,6 +3,6 @@
   "vertical_margin_ratio": 0.05,
   "tracking_start_ratio": 0.3,
   "crop_save_ratio": 0.5,
-  "conveyor_direction": "top_to_bottom",
+  "conveyor_direction": "left_to_right",
   "complete_threshold": 0.9
 }

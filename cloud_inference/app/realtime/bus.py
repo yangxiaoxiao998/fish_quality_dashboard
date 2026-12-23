@@ -103,8 +103,9 @@ def publish_frame(session_id: str, frame_id: int, jpeg_b64: str, extra: dict[str
     }
     if extra:
         fields["extra"] = json.dumps(extra, ensure_ascii=False)
-    # 实时攒批：允许队列积压更久（25fps×~20s=500，留余量到 1024）
-    return r.xadd(_frame_key(), fields, maxlen=1024, approximate=True)
+    # 帧流是实时低延迟管道，历史积压只会拖慢/跳帧。maxlen 收敛到与积压保护
+    # keep_latest 同量级，并用精确裁剪（Redis 6.0.16 approximate 按 100 条宏节点删）。
+    return r.xadd(_frame_key(), fields, maxlen=64, approximate=False)
 
 
 def read_frames(count: int = 64, block_ms: int = 1000) -> list[tuple[str, dict]]:
@@ -143,7 +144,11 @@ def trim_frame_stream_to(keep_latest: int) -> int:
         return 0
     if length <= keep_latest:
         return 0
-    return r.xtrim(_frame_key(), maxlen=keep_latest, approximate=True)
+    # 必须用精确裁剪（approximate=False）：Redis 6.0.16 的 approximate 按宏节点
+    # （stream-node-max-entries=100）整块删除，且 <100 条时完全不删，导致队列
+    # 长期被钉在 ~100 帧而非 keep_latest，端到端延迟随积压线性拉长（变慢/跳帧/
+    # 整段丢鱼）。队列量级很小（~百条），精确裁剪 O(length) 开销可忽略。
+    return r.xtrim(_frame_key(), maxlen=keep_latest, approximate=False)
 
 
 def read_frames_blocking(count: int = 128, block_ms: int = 6000) -> list[tuple[str, dict]]:
@@ -219,7 +224,7 @@ def trim_frames_stream(keep_latest: int = 256) -> int:
         return 0
     if length <= keep_latest:
         return 0
-    return r.xtrim(_frame_key(), maxlen=keep_latest, approximate=True)
+    return r.xtrim(_frame_key(), maxlen=keep_latest, approximate=False)
 
 
 def publish_result(result: dict[str, Any], maxlen: int = 500) -> str:
@@ -230,7 +235,7 @@ def publish_result(result: dict[str, Any], maxlen: int = 500) -> str:
     """
     r = get_redis()
     fields = {"ts": str(time.time()), "data": json.dumps(result, ensure_ascii=False)}
-    return r.xadd(_result_key(), fields, maxlen=maxlen, approximate=True)
+    return r.xadd(_result_key(), fields, maxlen=maxlen, approximate=False)
 
 
 def read_results(last_id: str = "$", count: int = 50, block_ms: int = 1000) -> list[tuple[str, dict]]:

@@ -492,6 +492,64 @@ def step_arched_back(args, ctx: dict) -> int:  # noqa: ARG001
     return rc
 
 
+def step_realtime_grounded_video(args, ctx: dict) -> int:  # noqa: ARG001
+    """实时收尾：把录制中已落盘的标注帧合成为 jobs/videos/grounded_sam.mp4。
+
+    实时链路在录制过程中已经把标注帧写到了 ``crop_images/annotated_frames/``
+    （``<frame>_grounded_sam.jpg``），这里用 FFmpeg 把图片序列编码成 H.264 视频，
+    不重新做检测。与离线 grounded_sam 阶段产物路径一致。
+    """
+    # 仅实时收尾模式需要；离线模式 grounded_sam 阶段已按源视频帧率生成结果视频，
+    # 这里若再合成会以 5fps 覆盖正确产物，故直接跳过。
+    if not getattr(args, "realtime_finalize", False):
+        return 0
+
+    annotated_dir = video_annotated_frames_dir(args.video_id)
+    frames = sorted(annotated_dir.glob("*_grounded_sam.jpg")) if annotated_dir.exists() else []
+    if not frames:
+        print(f"[realtime-grounded-video] 未找到标注帧，跳过合成：{_log(annotated_dir)}")
+        return 0
+
+    video_output = video_grounded_sam_video(args.video_id)
+    ensure_dir(video_output.parent)
+
+    # 用现有 FFmpegVideoWriter 自动选择 h264_nvenc / libx264。
+    from algorithms.core.grounded_sam_mmdet_batch_fix import FFmpegVideoWriter
+
+    import cv2 as _cv2
+
+    first = _cv2.imread(str(frames[0]))
+    if first is None:
+        print(f"[realtime-grounded-video] 读取首帧失败：{frames[0]}")
+        return 1
+    height, width = first.shape[:2]
+    # 实时链路按 FISH_REALTIME_PUBLISH_FPS（默认 5）推帧，标注帧也是 ~5fps；
+    # 合成视频用 5fps 保持播放节奏，与实时大屏一致。
+    writer = FFmpegVideoWriter(
+        output_path=video_output,
+        width=width,
+        height=height,
+        fps=5.0,
+    )
+    if not writer.isOpened():
+        print("[realtime-grounded-video] FFmpeg 无法创建输出视频")
+        return 1
+    args.resolved_video_encoder = writer.encoder_name
+    try:
+        for frame_path in frames:
+            frame = _cv2.imread(str(frame_path))
+            if frame is None:
+                continue
+            writer.write(frame)
+    finally:
+        writer.release()
+    print(
+        f"[realtime-grounded-video] 已合成标注视频：{_log(video_output)} "
+        f"frames={len(frames)} encoder={getattr(args, 'resolved_video_encoder', 'unknown')}"
+    )
+    return 0
+
+
 # 正式 pipeline stages：标定（calibrate）已经独立到 adjust_calibration，
 # 不再作为 stage。pipeline 只负责抽帧 / 矫正 / 检测分割 / 完整鱼筛选 /
 # 鱼体测量 / 弓背指标 / 发布。
@@ -504,6 +562,8 @@ STEPS = [
     ("filter_complete_fish", step_filter_complete),
     ("fish_condition", step_fish_condition),
     ("arched_back", step_arched_back),
+    # 实时收尾专用：跳过 grounded_sam 检测，用已落盘标注帧合成结果视频。
+    ("realtime_grounded_video", step_realtime_grounded_video),
 ]
 
 
@@ -1401,6 +1461,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"逗号分隔的步骤名；默认全部。选项: {','.join(name for name, _ in STEPS)}",
     )
     parser.add_argument(
+        "--realtime-finalize",
+        action="store_true",
+        help=(
+            "实时收尾模式：跳过 calibrate/video_to_frames/adjust_batch/grounded_sam，"
+            "直接从已落盘的 first_match crop/mask 与 annotated_frames 跑完整性/五维/弓背/发布。"
+        ),
+    )
+    parser.add_argument(
         "--no-publish",
         action="store_true",
         help="调试用：跳过 publish_results 阶段，不发布到 data/results/<video_id>/",
@@ -1440,6 +1508,13 @@ def main(argv: Iterable[str] | None = None) -> int:
         argv = argv_list[1:]
 
     args = parse_args(argv)
+
+    # 实时收尾模式：跳过 calibrate / video_to_frames / adjust_batch / grounded_sam。
+    # 这些重活已在实时链路（cloud_inference）完成：检测、跟踪、逐帧标注、测量均已
+    # 落盘到 data/jobs/<video_id>/（crop/mask/annotated_frames）。此处只跑完整性筛选、
+    # 五维指标、弓背与结果发布。由于 job 根/输入视频/first_match 已存在，必须跳过
+    # 主流程中"清空 job 根 / 复制输入视频"这些会破坏已落盘产物的步骤。
+    realtime_finalize_mode = bool(getattr(args, "realtime_finalize", False))
 
     # 0. 自动生成 video_id（用户未传时）
     user_provided_video_id = bool(getattr(args, "video_id", None))
@@ -1490,7 +1565,10 @@ def main(argv: Iterable[str] | None = None) -> int:
     partial_results = result_partial_dir(args.video_id)
 
     if job_root.exists():
-        if args.clean or args.overwrite:
+        if realtime_finalize_mode:
+            # 实时收尾：job 根与 first_match 已由实时链路落盘，绝不能清空。
+            print(f"[realtime-finalize] 复用已存在的 job 根：{_log(job_root)}")
+        elif args.clean or args.overwrite:
             if _ensure_safe_to_clean(job_root, JOBS_DIR, "job 根"):
                 remove_dir_contents(job_root)
                 print(f"[cleanup] 已清空 job 根：{_log(job_root)}")
@@ -1542,7 +1620,8 @@ def main(argv: Iterable[str] | None = None) -> int:
             original_input_video=input_video,
             calibration_source_image=calibration_source_image,
             calibration_json=calibration_json,
-            overwrite=args.overwrite,
+            # 实时收尾复用已存在的 job 根与输入视频，覆盖任何陈旧副本。
+            overwrite=args.overwrite or realtime_finalize_mode,
         )
     except (FileNotFoundError, FileExistsError) as exc:
         print(f"[ERROR] {exc}")
@@ -1681,7 +1760,9 @@ def _run_pipeline(args, state: PipelineState, ctx=None) -> int:
         try:
             final_dir = publish_results(
                 args.video_id,
-                overwrite=args.overwrite,
+                # 实时收尾：data/results/<id> 可能已被前端提前生成的报表目录占据，
+                # 或上一次收尾残留。收尾是"最终权威产物"，必须允许覆盖（原子 rename）。
+                overwrite=args.overwrite or getattr(args, "realtime_finalize", False),
                 original_input_video=input_video,
             )
             print(f"[publish] 长期结果：{_log(final_dir)}")

@@ -70,7 +70,10 @@ class Settings(BaseSettings):
     # 实时链路用 batch=4 引擎（b4）。实测固定 batch 引擎无论喂几帧都补齐到固定
     # batch 执行：b64 固定开销 ~340ms（消费上限 ~3fps），b4 单帧仅 ~33ms（可轻松
     # 追平 5fps 推帧），端到端延迟降到 ~1s 内。大 batch 引擎(b64/b128)只适合离线吞吐。
-    rfdetr_engine: str = "rfdetr-seg-medium-b4-fp16.engine"
+    # INT8（int8-fp16 混合）引擎实测单帧中位 16.97ms vs FP16 19.67ms（约 1.16x），
+    # 检测数量与 FP16 基本一致（IoU>=0.5 匹配率 >0.97）。用 INT8 引擎；若需回退，
+    # 改回 "rfdetr-seg-medium-b4-fp16.engine" 即可（两者 I/O 形状完全一致）。
+    rfdetr_engine: str = "rfdetr-seg-medium-b4-int8_fp16.engine"
 
     @property
     def preload_models(self) -> list[str]:
@@ -84,8 +87,8 @@ class Settings(BaseSettings):
     realtime_model: str = "vit_completeness"
     # 是否启用检测式实时编排（rfdetr_detect -> fish_measure）。为 False 时降级为整帧分类。
     realtime_detect: bool = True
-    # 实时检测置信度阈值（实时场景偏低，后续测量/完整性再筛；可用环境变量覆盖）
-    realtime_detect_threshold: float = 0.3
+    # 实时检测置信度阈值（当前上调到 0.7，抑制低置信误检；可用环境变量覆盖）
+    realtime_detect_threshold: float = 0.7
     # 逐帧跟踪帧率（ByteTrack 逻辑帧率，影响轨迹存活；与推送帧率接近即可）。
     # 必须与录制端 FISH_REALTIME_PUBLISH_FPS 对齐（默认 5），否则 lost_track_buffer
     # 会被错误换算成极短时间窗口，导致鱼短暂丢失就释放轨迹、track_id 暴涨，
@@ -134,6 +137,23 @@ class Settings(BaseSettings):
     realtime_measure_async: bool = True
     # 测量线程池大小（fish_measure 纯 CPU，可并行）
     realtime_measure_workers: int = 2
+    # 是否在检测前按系统标定透视矩阵把整帧矫正到传送带矩形画布：
+    # 只展示传送带区域、裁掉画外杂物（黑边为标定安全边距）。缺标定或矩阵无效时
+    # 自动退化为整幅原图检测（旧行为），不影响现有功能。
+    realtime_warp_to_belt: bool = True
+    # 展示裁剪：矫正画布 = 传送带本体 + 安全边距，标注帧若整张输出仍会保留
+    # 传送带以外的边距区域。开启后按标定 canvas_margin_* 在编码/落盘前裁掉
+    # 四周边距，只展示传送带矩形。检测仍跑整张画布，不影响跨边鱼检测与测量。
+    # 缺少 margin 元数据时自动不裁剪。
+    realtime_crop_to_belt: bool = True
+    # 统计裁剪：只把与传送带矩形有交集的鱼纳入跟踪/计数/测量/落盘。
+    # 与传送带矩形无交集的检测视为画外杂物，不参与计数（点选交集判定）。
+    # 需要标定 margin 元数据；缺失时不过滤（保留全部检测）。
+    realtime_count_belt_only: bool = True
+    # 录制中是否把每条鱼的首帧 crop/mask 与标注帧落盘到 data/jobs/<video_id>/。
+    # 落盘产物是录制结束后"轻量收尾"（完整性/肥满度/grounded_sam.mp4）的输入，
+    # 只在录制时做少量磁盘 IO，不做任何 CPU/GPU 密集计算。
+    realtime_persist_media: bool = True
 
     @property
     def models_dir(self) -> Path:

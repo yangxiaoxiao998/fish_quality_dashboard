@@ -69,24 +69,30 @@ function buildWsUrl(): string {
 }
 
 function connect() {
+  let socket: WebSocket
   try {
-    ws = new WebSocket(buildWsUrl())
+    socket = new WebSocket(buildWsUrl())
   } catch (e) {
     lastError.value = String(e)
     return
   }
-  ws.onopen = () => {
+  ws = socket
+  socket.onopen = () => {
+    if (ws !== socket) return
     connected.value = true
     lastError.value = ''
   }
-  ws.onclose = () => {
+  socket.onclose = () => {
+    if (ws !== socket) return
     connected.value = false
     if (!closedByUs) scheduleReconnect()
   }
-  ws.onerror = () => {
+  socket.onerror = () => {
+    if (ws !== socket) return
     lastError.value = '连接云端推理服务失败'
   }
-  ws.onmessage = (ev) => {
+  socket.onmessage = (ev) => {
+    if (ws !== socket) return
     try {
       const msg = JSON.parse(ev.data)
       if (msg.type !== 'result' || !msg.data) return

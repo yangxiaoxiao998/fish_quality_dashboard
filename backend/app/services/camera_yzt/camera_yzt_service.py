@@ -2184,9 +2184,22 @@ class CameraServiceYzt:
                         print(f"[camera_yzt] remove_video_task failed: {e}")
                 elif update_video_task:
                     if transcoded_path and Path(transcoded_path).exists() and Path(transcoded_path).stat().st_size > 0:
-                        session_repo.update_video_task_status(
-                            db, video_id=video_id, status="done"
-                        )
+                        if queue_algorithm:
+                            # 还有后续任务要入队（实时收尾 or 离线 pipeline），
+                            # 不能在这里提前置 done：否则前端会立刻判定"已完成"并抢先
+                            # 调 /video-pdf/generate 在 data/results/<id>/reports/ 生成
+                            # 不完整报表，随后收尾任务的 publish_results 会因目录已存在
+                            # 而失败，最终把任务错误地标成 failed（前端持续提示"仍在运行中"）。
+                            #   - 实时收尾模式：置 processing，收尾成功后由 handler 置 done；
+                            #   - 离线 pipeline 模式：置 queued，worker 完成后置 done。
+                            initial_status = "queued" if OFFLINE_PIPELINE_ENABLED else "processing"
+                            session_repo.update_video_task_status(
+                                db, video_id=video_id, status=initial_status
+                            )
+                        else:
+                            session_repo.update_video_task_status(
+                                db, video_id=video_id, status="done"
+                            )
                     else:
                         err_msg = (
                             f"video file missing or empty: "
@@ -2249,24 +2262,51 @@ class CameraServiceYzt:
                 queue_message = f"queue_algorithm=False (reason={reason})"
                 print(f"[camera_yzt] skip algorithm queue (reason={reason})")
             elif not OFFLINE_PIPELINE_ENABLED:
-                # 实时系统改造：默认不再入队离线整视频 pipeline，由实时链路承担推理。
-                # 视频文件已在停止时合并并写入 video_task（状态已置 done）。
-                # 注意：实时推理已在录制过程中完成，这里视为“已处理成功”，
-                # 不再给前端透出 queued=False（避免误导性“算法未入队”提示）。
+                # 实时系统改造：不再入队离线整视频 pipeline（不重跑 GPU 检测）。
+                # 实时链路已在录制中完成检测/跟踪/测量，并把 crop/mask/标注帧落盘。
+                # 录制结束后入队「轻量收尾」任务：只补完整性 ViT / 肥满度 / 鱼图 /
+                # grounded_sam.mp4 / pipeline_state.json 阶段耗时，不争用录制中的 GPU/CPU。
                 queued = True
-                queue_message = (
-                    "实时推理已在录制过程中完成（离线 pipeline 已禁用，"
-                    "FISH_OFFLINE_PIPELINE_ENABLED=false）。"
-                )
-                print(
-                    f"[camera_yzt] offline pipeline disabled -> realtime only "
-                    f"(video_id={video_id})"
-                )
-                if video_id:
-                    self._record_event(
-                        "offline_pipeline_skipped_realtime_only",
-                        video_id=video_id,
-                    )
+                queue_message = "实时推理已完成，已入队录制结束收尾任务（完整性/肥满度/结果视频）。"
+                if (
+                    video_id
+                    and transcoded_path
+                    and Path(transcoded_path).exists()
+                    and Path(transcoded_path).stat().st_size > 0
+                    and stopped_frames_written > 0
+                ):
+                    try:
+                        from app.workers.queue import enqueue_realtime_finalize
+
+                        job_id = enqueue_realtime_finalize(
+                            video_id=video_id,
+                            input_video=transcoded_path,
+                            force_all_complete=self._force_all_complete,
+                        )
+                        queue_message = (
+                            "实时推理已完成，已入队录制结束收尾任务"
+                            "（完整性/肥满度/鱼图/结果视频/阶段耗时）。"
+                        )
+                        self._record_event(
+                            "realtime_finalize_queued",
+                            video_id=video_id,
+                            job_id=job_id,
+                        )
+                        print(
+                            f"[camera_yzt] realtime finalize queued: "
+                            f"video_id={video_id} job_id={job_id}"
+                        )
+                    except Exception as e:
+                        queue_error = str(e)
+                        print(f"[camera_yzt] realtime finalize queue failed: {e!r}")
+                else:
+                    if video_id:
+                        self._record_event(
+                            "realtime_finalize_skipped_no_video",
+                            video_id=video_id,
+                        )
+                    queue_message = "实时推理已完成，但未找到有效视频，跳过录制结束收尾任务。"
+                    print(f"[camera_yzt] {queue_message}")
             else:
                 try:
                     if (

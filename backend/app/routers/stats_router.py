@@ -187,10 +187,16 @@ def build_dynamic_distribution(
 def stats_distribution(
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
+    video_id: Optional[str] = None,
     db: Session = Depends(get_db),
 ) -> dict:
     """
     首页四个统计图所需分布数据。
+
+    两种数据来源：
+        - 未传 video_id：按时间范围聚合（首页/历史统计）。
+        - 传 video_id：只统计该视频（录制中的实时大屏统计，数据来自实时链路
+          按 track_id 写入 fish 表的结果）。
 
     字段（每个 distribution 都是 [{label, min, max, count, ratio}]）：
         length_distribution      体长分布  (cm, digits=2)
@@ -208,18 +214,20 @@ def stats_distribution(
         - 单点 → 1 个 bin，ratio=1
         - ratio 之和 = 1（最后一个用 1-之前之和修正浮点误差）
     """
-    stmt = (
-        select(Fish)
-        .join(VideoTask, Fish.video_id == VideoTask.video_id)
-        .where(Fish.status == "done")
-    )
+    video_id = (video_id or "").strip() or None
 
-    start_dt = _parse_range_dt(start_time)
-    if start_dt:
-        stmt = stmt.where(VideoTask.created_at >= start_dt)
-    end_dt = _parse_range_dt(end_time)
-    if end_dt:
-        stmt = stmt.where(VideoTask.created_at <= end_dt)
+    stmt = select(Fish).where(Fish.status == "done")
+    if video_id:
+        # 实时/单视频统计：直接按 video_id 过滤，不受创建时间范围影响。
+        stmt = stmt.where(Fish.video_id == video_id)
+    else:
+        stmt = stmt.join(VideoTask, Fish.video_id == VideoTask.video_id)
+        start_dt = _parse_range_dt(start_time)
+        if start_dt:
+            stmt = stmt.where(VideoTask.created_at >= start_dt)
+        end_dt = _parse_range_dt(end_time)
+        if end_dt:
+            stmt = stmt.where(VideoTask.created_at <= end_dt)
 
     fishes = db.execute(stmt).scalars().all()
 

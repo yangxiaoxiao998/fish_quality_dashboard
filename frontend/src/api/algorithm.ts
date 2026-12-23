@@ -35,6 +35,10 @@ export interface AlgorithmCalibrationDetail {
   rectified_preview_path?: string | null
   rectified_preview_url?: string | null
   transform_matrix?: number[][] | number[] | null
+  source_points?: number[][] | number[] | null
+  target_points?: number[][] | number[] | null
+  output_width?: number | null
+  output_height?: number | null
   vertical_distance?: number | null
   pixel_length?: number | null
   mm_per_pixel?: number | null

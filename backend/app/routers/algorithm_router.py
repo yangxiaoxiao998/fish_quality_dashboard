@@ -305,6 +305,10 @@ def _normalize_calibration_field_aliases(raw: dict[str, Any] | None) -> dict[str
             "corrected_preview_url",
         ) or None,
         "transform_matrix": matrix,
+        "source_points": _first("source_points", "src_points", "src_pts"),
+        "target_points": _first("target_points", "dst_points", "dst_pts"),
+        "output_width": raw.get("output_width") or raw.get("outputWidth"),
+        "output_height": raw.get("output_height") or raw.get("outputHeight"),
         "vertical_distance": raw.get("vertical_distance") or raw.get("verticalDistance"),
         "pixel_length": raw.get("pixel_length") or raw.get("pixelLength"),
         "mm_per_pixel": raw.get("mm_per_pixel") or raw.get("mmPerPixel"),
@@ -370,6 +374,10 @@ def _build_calibration_status_payload() -> dict[str, Any]:
     payload["belt_mask_url"] = data.get("belt_mask_url")
     payload["rectified_preview_url"] = data.get("rectified_preview_url")
     payload["transform_matrix"] = data.get("transform_matrix")
+    payload["source_points"] = data.get("source_points")
+    payload["target_points"] = data.get("target_points")
+    payload["output_width"] = data.get("output_width")
+    payload["output_height"] = data.get("output_height")
     payload["vertical_distance"] = data.get("vertical_distance")
     payload["pixel_length"] = data.get("pixel_length")
     payload["note"] = data.get("note") or ""

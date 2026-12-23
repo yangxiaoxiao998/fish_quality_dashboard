@@ -836,6 +836,100 @@ def run_video_pipeline_cli(
     return response
 
 
+def run_realtime_finalize_cli(
+    *,
+    video_id: str,
+    input_video: str,
+    force_all_complete: bool = False,
+    conveyor_direction: str | None = None,
+    timeout: int = DEFAULT_PIPELINE_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """录制结束后的「轻量收尾」CLI。
+
+    复用 ``algorithms.tools.run_video_pipeline`` 的 ``--steps`` 子集能力，但**跳过**
+    ``calibrate / video_to_frames / adjust_batch / grounded_sam``：这些重活在实时链路
+    中已经完成（检测、跟踪、逐帧标注、测量），此处只补齐实时链路缺失的部分：
+
+    - ``filter_complete_fish``：按光圈弹窗的完整性开关，用 ViT 判断（或跳过）并
+      把 crop/mask 整理到 complete_match / incomplete_match；
+    - ``fish_condition``：五维指标 + 肥满度 + 体表破损，写 measurement CSV；
+    - ``arched_back`` + ``publish_results``：弓背指标回填并发布到 data/results/<id>/。
+
+    这样录制结束后无需重跑 GPU 检测，且会写入 ``data/jobs/<id>/state/pipeline_state.json``
+    的阶段耗时，供「算法任务监控」页展示。
+    """
+    _ensure_dirs()
+
+    video = Path(input_video).expanduser()
+    if not video.is_absolute():
+        video = PROJECT_ROOT / video
+    if not video.exists():
+        return {
+            "ok": False,
+            "returncode": -1,
+            "error_message": f"输入视频不存在：{video}",
+        }
+
+    command = _module_command(
+        "algorithms.tools.run_video_pipeline",
+        "--input-video", str(video),
+        "--video-id", str(video_id),
+        "--steps", "filter_complete_fish,fish_condition,arched_back,realtime_grounded_video",
+        "--realtime-finalize",
+    )
+    if force_all_complete:
+        command.append("--force-all-complete")
+
+    result = _run_cli(
+        command,
+        timeout=timeout,
+        log_name="run_realtime_finalize",
+        extra_log={
+            "input_video": str(video),
+            "video_id": video_id,
+            "force_all_complete": force_all_complete,
+            "conveyor_direction": conveyor_direction,
+        },
+    )
+
+    pipeline_payload: dict[str, Any] | None = None
+    error_text = ""
+    try:
+        pipeline_payload = read_pipeline_result(video_id)
+    except Exception:
+        pipeline_payload = None
+    try:
+        error_text = read_error_conclusion(video_id)
+    except Exception:
+        error_text = ""
+
+    status = pipeline_payload.get("status") if pipeline_payload else None
+    ok = result["returncode"] == 0 and status == "done"
+
+    response: dict[str, Any] = {
+        "ok": ok,
+        "returncode": result["returncode"],
+        "video_id": video_id,
+        "status": status,
+        "result_dir": f"data/results/{video_id}" if video_id else None,
+        "pipeline_result": pipeline_payload,
+        "error_conclusion_text": error_text,
+        "stdout": result["stdout"],
+        "stderr": result["stderr"],
+        "log_path": result["log_path"],
+    }
+    if not ok:
+        response["error_message"] = (
+            (pipeline_payload or {}).get("error_message")
+            or error_text
+            or result.get("error_message")
+            or result["stderr"]
+            or result["stdout"]
+            or "实时收尾处理失败"
+        )
+    return response
+
+
 def algorithm_path_to_static_url(path: str | None) -> str | None:
     if not path:
         return None
@@ -864,4 +958,5 @@ __all__ = [
     "read_error_conclusion",
     "run_calibration_cli",
     "run_video_pipeline_cli",
+    "run_realtime_finalize_cli",
 ]

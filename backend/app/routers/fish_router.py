@@ -971,6 +971,38 @@ def export_videos(db: Session = Depends(get_db)):
     )
 
 
+@router.get("/videos/{video_id}/fishes/{track_id}/crop-image")
+def get_live_fish_crop_image(video_id: str, track_id: str):
+    """实时录制中按 track_id 返回该鱼首帧 crop 图片。
+
+    实时链路把首帧 crop 落盘到 ``data/jobs/<video_id>/crop_images/first_match/``，
+    但该目录不在 /static 挂载范围内（jobs 属于私有中间产物）。大屏录制中需要
+    查看鱼体图像，这里做一次安全的反查后直接返回文件流。
+    """
+    if not video_id:
+        raise HTTPException(status_code=400, detail="video_id 不能为空")
+    try:
+        tid = int(track_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="track_id 非法")
+    if tid < 0:
+        raise HTTPException(status_code=404, detail="track_id 非法")
+
+    from app.paths import JOBS_DIR
+
+    first_dir = JOBS_DIR / video_id / "crop_images" / "first_match"
+    prefix = f"id_{tid}_"
+    try:
+        entries = list(first_dir.iterdir()) if first_dir.exists() else []
+    except OSError:
+        entries = []
+    for entry in entries:
+        name = entry.name
+        if name.startswith(prefix) and name.endswith("_crop.jpg") and entry.is_file():
+            return FileResponse(str(entry), media_type="image/jpeg")
+    raise HTTPException(status_code=404, detail="未找到该鱼的实时裁剪图像")
+
+
 @router.get("/videos/{video_id}/fishes")
 def list_fishes(
     video_id: str,

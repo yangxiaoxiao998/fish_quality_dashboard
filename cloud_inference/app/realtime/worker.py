@@ -91,6 +91,9 @@ class RealtimeWorker:
                     sys.path.insert(0, p)
         except Exception:  # noqa: BLE001
             pass
+        # 传送带透视矫正：整帧 warp 到标定画布，只展示传送带区域（裁掉画外杂物）。
+        # 缺标定 / 矩阵无效 / 配置关闭时，_belt_warp() 返回 None，退化为整幅原图。
+        self._belt_warp_cache = self._load_belt_warp()
         self._annotator = RealtimeAnnotator(
             fps=self.settings.realtime_track_fps,
             mask_alpha=self.settings.realtime_mask_alpha,
@@ -114,7 +117,41 @@ class RealtimeWorker:
         self._measure_threads: list[threading.Thread] = []
         self._measure_stop = threading.Event()
         self._measure_submitted = 0
+        # 录制中落盘去重：每个 session 已落盘首帧的 track_id（保证一条鱼只存一帧）。
+        self._persisted_tracks: dict[str, set[int]] = {}
+        self._persisted_tracks_lock = threading.Lock()
         self._start_measure_workers()
+
+    # ------------------------------------------------------------------
+    # 录制中落盘：把每条鱼首帧 crop/mask 与标注帧写到 data/jobs/<video_id>/，
+    # 作为录制结束后「轻量收尾」（完整性/肥满度/grounded_sam.mp4）的输入。
+    # 只做少量磁盘 IO，不做任何 CPU/GPU 密集计算。
+    # ------------------------------------------------------------------
+    def _media_output_dirs(self, video_id: str):
+        if not getattr(self.settings, "realtime_persist_media", True):
+            return None, None
+        if not video_id:
+            return None, None
+        try:
+            import sys
+            project_root = str(self.settings.project_root)
+            algorithms_root = str(self.settings.algorithms_root)
+            for p in (project_root, algorithms_root):
+                if p not in sys.path:
+                    sys.path.insert(0, p)
+            from config.paths import (
+                ensure_dir,
+                video_annotated_frames_dir,
+                video_first_match_dir,
+            )
+            first = video_first_match_dir(video_id)
+            annotated = video_annotated_frames_dir(video_id)
+            ensure_dir(first)
+            ensure_dir(annotated)
+            return first, annotated
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("media persist dirs failed: %s", exc)
+            return None, None
 
     def _record_stage(self, name: str, ms: float) -> None:
         """记录一次阶段耗时（毫秒），供 stats() 输出分桶统计。"""
@@ -147,6 +184,140 @@ class RealtimeWorker:
         except Exception as exc:  # noqa: BLE001
             logger.warning("realtime: load mm_per_pixel failed: %s", exc)
             return None
+
+    def _load_belt_warp(self) -> dict[str, Any] | None:
+        """读取系统标定透视矩阵与输出画布尺寸，供整帧矫正到传送带区域。
+
+        返回 dict(matrix, width, height) 或 None（无标定/矩阵无效/开关关闭）。
+        纯读取，绝不写任何配置；失败静默退化，不影响现有检测链路。
+        """
+        if not getattr(self.settings, "realtime_warp_to_belt", True):
+            return None
+        try:
+            import json as _json
+            import numpy as _np
+
+            from algorithms.core.calibration_config import (
+                candidate_transform_json_paths,
+                normalize_transform_matrix,
+            )
+
+            for path in candidate_transform_json_paths():
+                if not path.exists():
+                    continue
+                try:
+                    data = _json.loads(path.read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                try:
+                    matrix = normalize_transform_matrix(
+                        data.get("transform_matrix")
+                    )
+                except Exception:  # noqa: BLE001
+                    continue
+                out_w = data.get("output_width")
+                out_h = data.get("output_height")
+                if out_w is None:
+                    out_w = data.get("pixel_length")
+                if out_h is None:
+                    out_h = data.get("vertical_distance")
+                try:
+                    out_w = int(out_w)
+                    out_h = int(out_h)
+                except (TypeError, ValueError):
+                    out_w = None
+                    out_h = None
+                if not out_w or not out_h or out_w <= 0 or out_h <= 0:
+                    logger.warning(
+                        "realtime belt warp: calibration missing output size in %s",
+                        path,
+                    )
+                    return None
+                matrix_np = _np.asarray(matrix, dtype=_np.float32)
+                margin = self._load_belt_margins(data, out_w, out_h)
+                logger.info(
+                    "realtime belt warp enabled: %dx%d from %s (crop margins="
+                    "l%d r%d t%d b%d)",
+                    out_w,
+                    out_h,
+                    path,
+                    margin["left"],
+                    margin["right"],
+                    margin["top"],
+                    margin["bottom"],
+                )
+                return {
+                    "matrix": matrix_np,
+                    "width": out_w,
+                    "height": out_h,
+                    "margin": margin,
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("realtime belt warp: load failed: %s", exc)
+        return None
+
+    @staticmethod
+    def _load_belt_margins(
+        data: dict, out_w: int, out_h: int
+    ) -> dict[str, int]:
+        """从标定 JSON 读取展示裁剪边距；缺失/非法时全 0（不裁剪）。
+
+        画布 = 传送带本体 + 安全边距。``canvas_margin_*`` 是标定直接写入的
+        边距像素；老配置缺失时用 ``pixel_length``/``vertical_distance``
+        反推：belt = output - 2 * margin。
+        """
+
+        def _as_int(value: Any) -> int:
+            try:
+                v = int(value)
+            except (TypeError, ValueError):
+                return 0
+            return v if v > 0 else 0
+
+        left = _as_int(data.get("canvas_margin_left_px"))
+        right = _as_int(data.get("canvas_margin_right_px"))
+        top = _as_int(data.get("canvas_margin_top_px"))
+        bottom = _as_int(data.get("canvas_margin_bottom_px"))
+
+        if left == 0 and right == 0 and top == 0 and bottom == 0:
+            belt_w = _as_int(data.get("pixel_length"))
+            belt_h = _as_int(data.get("vertical_distance"))
+            if 0 < belt_w < out_w:
+                left = right = (out_w - belt_w) // 2
+            if 0 < belt_h < out_h:
+                top = bottom = (out_h - belt_h) // 2
+
+        # 防御：裁剪后必须至少保留 2px。
+        if left + right >= out_w:
+            left = right = 0
+        if top + bottom >= out_h:
+            top = bottom = 0
+        return {"left": left, "right": right, "top": top, "bottom": bottom}
+
+    def _warp_frame_to_belt(self, img: Image.Image) -> Image.Image:
+        """把整帧透视矫正到传送带画布；未启用/失败时原样返回。"""
+        spec = self._belt_warp_cache
+        if not spec:
+            return img
+        try:
+            import cv2
+            import numpy as np
+
+            arr = np.asarray(img.convert("RGB"))
+            warped = cv2.warpPerspective(
+                arr,
+                spec["matrix"],
+                (spec["width"], spec["height"]),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0),
+            )
+            return Image.fromarray(warped, mode="RGB")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("realtime belt warp: frame warp failed: %s", exc)
+            return img
 
     def start(self) -> None:
         bus.ensure_group()
@@ -322,6 +493,7 @@ class RealtimeWorker:
             if img is None:
                 self._errors += 1
                 continue
+            img = self._warp_frame_to_belt(img)
             combined.append((fields, img))
 
         # 按 batch_size 切分
@@ -395,11 +567,16 @@ class RealtimeWorker:
                 err = det_out.get("error_message", "detect failed")
             else:
                 try:
+                    # 统计裁剪：先剔除与传送带矩形无交集的检测，让跟踪/计数/
+                    # 测量/落盘都只针对传送带内（含跨边）的鱼。
+                    det_arrays = self._filter_det_arrays_to_belt(
+                        det_out.get("det_arrays") or {}
+                    )
                     # 同步渲染：track + 画框 + JPEG 编码 + 随本帧结构化结果一起发布。
                     # 保证 frame_id / src_ts 严格有序、无跳帧、无回溯。
                     t0 = time.perf_counter()
                     annotated_jpeg_b64, tracked_fish = self._annotate_frame(
-                        session_id, frame_id, img, det_out.get("det_arrays") or {}
+                        session_id, frame_id, img, det_arrays
                     )
                     self._record_stage("annotate", (time.perf_counter() - t0) * 1000)
                     t0 = time.perf_counter()
@@ -410,8 +587,11 @@ class RealtimeWorker:
                     self._rendered += 1
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("annotate/track failed, fallback to detect-only: %s", exc)
+                    fallback_fish = self._filter_fish_to_belt(
+                        det_out.get("fish", [])
+                    )
                     fish_results = self._measure_fish(
-                        engine, img, det_out.get("fish", []), session_id, frame_id
+                        engine, img, fallback_fish, session_id, frame_id
                     )
                 self._detected_fish += len(fish_results)
         else:
@@ -484,10 +664,213 @@ class RealtimeWorker:
         annotated_bgr, tracked_fish = self._annotator.annotate(
             session_id, frame_id, frame_bgr, det_arrays
         )
+        # 展示裁剪：只保留传送带矩形，去掉标定安全边距。检测/坐标仍基于整画布，
+        # 因此测量与跨边鱼不受影响；这里只影响编码与落盘的展示帧。
+        annotated_bgr = self._crop_to_belt(annotated_bgr)
         # 转 JPEG base64
         ok, enc = cv2.imencode(".jpg", annotated_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
         b64 = base64.b64encode(enc.tobytes()).decode("ascii") if ok else None
+        # 录制中落盘标注帧，供录制结束后合成 grounded_sam.mp4（不额外编码，直接写 JPEG）
+        self._persist_annotated_frame(session_id, frame_id, annotated_bgr)
         return b64, tracked_fish
+
+    def _belt_bounds(self, width: int, height: int) -> tuple[float, float, float, float] | None:
+        """传送带矩形在整画布坐标系内的 (x1, y1, x2, y2)。
+
+        未启用统计裁剪 / 无标定 / 无 margin 时返回 None（不过滤）。
+        """
+        if not getattr(self.settings, "realtime_count_belt_only", True):
+            return None
+        spec = self._belt_warp_cache
+        if not spec:
+            return None
+        margin = spec.get("margin")
+        if not margin:
+            return None
+        x1 = float(margin["left"])
+        y1 = float(margin["top"])
+        x2 = float(width - margin["right"])
+        y2 = float(height - margin["bottom"])
+        if x2 - x1 < 2 or y2 - y1 < 2:
+            return None
+        return x1, y1, x2, y2
+
+    @staticmethod
+    def _box_intersects(
+        bbox: Any, bounds: tuple[float, float, float, float]
+    ) -> bool:
+        """bbox 与传送带矩形是否有交集（任一重叠即保留）。"""
+        try:
+            bx1, by1, bx2, by2 = [float(v) for v in bbox[:4]]
+        except (TypeError, ValueError, IndexError):
+            return False
+        x1, y1, x2, y2 = bounds
+        return bx1 <= x2 and bx2 >= x1 and by1 <= y2 and by2 >= y1
+
+    def _filter_det_arrays_to_belt(self, det_arrays: dict) -> dict:
+        """只保留与传送带矩形有交集的检测（供跟踪/计数/测量）。
+
+        判定为 bbox 与传送带矩形重叠即保留，因此横跨传送带边缘、部分落在
+        安全边距带里的鱼仍会计入；完全落在带外（无交集）的才丢弃。
+        无坐标/未启用时原样返回。
+        """
+        if not det_arrays:
+            return det_arrays
+        xyxy = det_arrays.get("xyxy")
+        if xyxy is None or len(xyxy) == 0:
+            return det_arrays
+        try:
+            arr = np.asarray(xyxy, dtype=np.float32)
+        except Exception:  # noqa: BLE001
+            return det_arrays
+        spec = self._belt_warp_cache
+        width = int(spec["width"]) if spec else None
+        height = int(spec["height"]) if spec else None
+        if not width or not height:
+            return det_arrays
+        bounds = self._belt_bounds(width, height)
+        if bounds is None:
+            return det_arrays
+        x1, y1, x2, y2 = bounds
+        keep = (
+            (arr[:, 0] <= x2)
+            & (arr[:, 2] >= x1)
+            & (arr[:, 1] <= y2)
+            & (arr[:, 3] >= y1)
+        )
+        if bool(keep.all()):
+            return det_arrays
+        if not bool(keep.any()):
+            out = dict(det_arrays)
+            out["xyxy"] = arr[:0]
+            for key in ("confidence", "class_id"):
+                value = det_arrays.get(key)
+                if value is not None:
+                    out[key] = np.asarray(value)[:0]
+            mask = det_arrays.get("mask")
+            if mask is not None:
+                out["mask"] = np.asarray(mask)[:0]
+            return out
+        out = dict(det_arrays)
+        out["xyxy"] = arr[keep]
+        for key in ("confidence", "class_id"):
+            value = det_arrays.get(key)
+            if value is not None:
+                out[key] = np.asarray(value)[keep]
+        mask = det_arrays.get("mask")
+        if mask is not None:
+            out["mask"] = np.asarray(mask)[keep]
+        return out
+
+    def _filter_fish_to_belt(self, fish_list: list[dict]) -> list[dict]:
+        """fallback 模式：按 bbox 与传送带矩形是否有交集过滤鱼列表。"""
+        if not fish_list:
+            return fish_list
+        spec = self._belt_warp_cache
+        if not spec:
+            return fish_list
+        bounds = self._belt_bounds(int(spec["width"]), int(spec["height"]))
+        if bounds is None:
+            return fish_list
+        return [f for f in fish_list if self._box_intersects(f.get("bbox"), bounds)]
+
+    def _crop_to_belt(self, annotated_bgr):
+        """按标定安全边距裁掉传送带以外区域，只保留传送带矩形。
+
+        未启用 / 无标定 / 无 margin / 尺寸不匹配时原样返回，绝不破坏展示。
+        """
+        if not getattr(self.settings, "realtime_crop_to_belt", True):
+            return annotated_bgr
+        spec = self._belt_warp_cache
+        if not spec:
+            return annotated_bgr
+        margin = spec.get("margin")
+        if not margin:
+            return annotated_bgr
+        left = margin["left"]
+        right = margin["right"]
+        top = margin["top"]
+        bottom = margin["bottom"]
+        if left == 0 and right == 0 and top == 0 and bottom == 0:
+            return annotated_bgr
+        try:
+            h, w = annotated_bgr.shape[:2]
+            x1 = left
+            y1 = top
+            x2 = w - right
+            y2 = h - bottom
+            if x2 - x1 < 2 or y2 - y1 < 2:
+                return annotated_bgr
+            return annotated_bgr[y1:y2, x1:x2].copy()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("realtime belt crop failed: %s", exc)
+            return annotated_bgr
+
+    def _persist_annotated_frame(
+        self, session_id: str, frame_id: int, annotated_bgr,
+    ) -> None:
+        if not getattr(self.settings, "realtime_persist_media", True):
+            return
+        try:
+            _first, annotated_dir = self._media_output_dirs(session_id)
+            if annotated_dir is None:
+                return
+            from config.naming import make_annotated_frame_name
+            import cv2
+            target = annotated_dir / make_annotated_frame_name(int(frame_id))
+            if not target.exists():
+                cv2.imwrite(str(target), annotated_bgr)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("persist annotated frame failed: %s", exc)
+
+    def _persist_fish_sample(
+        self, session_id: str, track_id: int, frame_id: int,
+        crop, sub_mask,
+    ) -> None:
+        """落盘每条鱼的首帧 crop/mask（同一 track_id 只保留一帧）。
+
+        关键：离线 pipeline 按 ``data/jobs/<id>/crop_images/first_match`` 里的
+        crop/mask 对判定"一条鱼"。若这里每个 track_id 的每一帧都落盘，收尾阶段会
+        把同一条鱼的多帧当成多条鱼，导致 CSV 出现重复 ``fish_id``，入库时
+        （import_pipeline_result_payload_to_db 的 duplicate fish_id 校验）直接失败。
+        因此每个 session 的每个 track_id 只落盘一次首帧。
+        """
+        if not getattr(self.settings, "realtime_persist_media", True):
+            return
+        if track_id is None or int(track_id) < 0:
+            return
+        tid = int(track_id)
+        try:
+            with self._persisted_tracks_lock:
+                persisted = self._persisted_tracks.setdefault(session_id, set())
+                if tid in persisted:
+                    return
+                persisted.add(tid)
+                # 防止集合随 session 无界增长：超过上限时丢弃最旧的 session。
+                while len(self._persisted_tracks) > self._max_measure_sessions:
+                    oldest = next(iter(self._persisted_tracks))
+                    if oldest == session_id:
+                        break
+                    self._persisted_tracks.pop(oldest, None)
+            first_dir, _ann = self._media_output_dirs(session_id)
+            if first_dir is None:
+                return
+            from config.naming import make_fish_crop_name, make_fish_mask_name
+            import cv2
+            crop_path = first_dir / make_fish_crop_name(tid, int(frame_id))
+            mask_path = first_dir / make_fish_mask_name(tid, int(frame_id))
+            rgb = np.asarray(crop.convert("RGB"))
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            cv2.imwrite(str(crop_path), bgr)
+            cv2.imwrite(str(mask_path), sub_mask)
+        except Exception as exc:  # noqa: BLE001
+            # 落盘失败：从未持久化集合回滚，允许后续帧重试首帧落盘。
+            try:
+                with self._persisted_tracks_lock:
+                    self._persisted_tracks.get(session_id, set()).discard(tid)
+            except Exception:  # noqa: BLE001
+                pass
+            logger.warning("persist fish sample failed: %s", exc)
 
     def _measure_fish(
         self, engine, img: Image.Image, dets: list[dict],
@@ -546,6 +929,12 @@ class RealtimeWorker:
                         sub_mask = np.full((y2 - y1, x2 - x1), 255, dtype=np.uint8)
                 else:
                     sub_mask = np.full((y2 - y1, x2 - x1), 255, dtype=np.uint8)
+
+                # 录制中落盘该鱼首帧 crop/mask（供录制结束后完整性/肥满度收尾使用）
+                if tid is not None and int(tid) >= 0:
+                    self._persist_fish_sample(
+                        session_id, int(tid), frame_id, crop, sub_mask,
+                    )
 
                 item = BatchItem(
                     image=None,
@@ -610,6 +999,8 @@ class RealtimeWorker:
             self._measure_cache.pop(session_id, None)
         with self._overlap_lock:
             self._session_overlap.pop(session_id, None)
+        with self._persisted_tracks_lock:
+            self._persisted_tracks.pop(session_id, None)
         try:
             self._annotator.drop_session(session_id)
         except Exception:  # noqa: BLE001
@@ -679,6 +1070,21 @@ class RealtimeWorker:
             "detect_threshold": self.settings.realtime_detect_threshold,
             "measure_enabled": self._mm_per_pixel is not None,
             "mm_per_pixel": self._mm_per_pixel,
+            "belt_warp": (
+                {
+                    "width": self._belt_warp_cache["width"],
+                    "height": self._belt_warp_cache["height"],
+                    "crop": self._belt_warp_cache.get("margin"),
+                    "crop_to_belt": bool(
+                        getattr(self.settings, "realtime_crop_to_belt", True)
+                    ),
+                    "count_belt_only": bool(
+                        getattr(self.settings, "realtime_count_belt_only", True)
+                    ),
+                }
+                if self._belt_warp_cache
+                else None
+            ),
             "model": "rfdetr_detect" if self.settings.realtime_detect else self.settings.realtime_model,
             "stage_stats_ms": stage_stats,
         }

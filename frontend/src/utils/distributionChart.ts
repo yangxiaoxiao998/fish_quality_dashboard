@@ -79,18 +79,26 @@ export function setDistributionChartOption(
         ].join('<br/>')
       },
     },
-    grid: { top: 32, right: 12, bottom: 56, left: 50 },
+    grid: { top: 16, right: 8, bottom: 34, left: 54 },
     xAxis: {
       type: 'category',
       name: xAxisName,
-      nameLocation: 'middle',
-      nameGap: 42,
-      nameTextStyle: { color: 'rgb(255,255,255,0.7)', fontSize: 11 },
+      // 横轴标题放在 X 轴下方、与轴标签同一行，并贴在最左侧（0 左边），
+      // 不再单独占用底部空间，让柱状图有更多高度。
+      nameLocation: 'start',
+      nameGap: 14,
+      nameTextStyle: {
+        color: 'rgb(255,255,255,0.7)',
+        fontSize: 10,
+        align: 'right',
+        verticalAlign: 'top',
+      },
       data: labels,
       axisLine: { lineStyle: { color: 'rgb(255,255,255,0.2)' } },
       axisLabel: {
         color: 'rgb(255,255,255,0.6)',
         fontSize: 10,
+        margin: 6,
         rotate: labels.length > 6 ? 30 : 0,
       },
     },

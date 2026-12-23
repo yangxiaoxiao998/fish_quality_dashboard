@@ -120,9 +120,12 @@ class RealtimeFramePublisher:
                         "ts": str(time.time()),
                         "jpeg_b64": b64,
                     },
-                    # 实时攒批：保留更长的帧缓冲（25fps×~20s=500，留余量到 1024）
-                    maxlen=1024,
-                    approximate=True,
+                    # 帧流是实时低延迟管道，历史积压只会拖慢/跳帧。maxlen 收敛到与
+                    # 积压保护 keep_latest 同量级，并用精确裁剪（Redis 6.0.16
+                    # approximate 按 stream-node-max-entries=100 的宏节点整块删，
+                    # 且 <100 条不删，会导致队列被钉在 ~100 帧、延迟线性拉长）。
+                    maxlen=64,
+                    approximate=False,
                 )
                 self.published += 1
             except Exception:  # noqa: BLE001

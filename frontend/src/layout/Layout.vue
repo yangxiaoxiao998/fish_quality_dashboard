@@ -4,7 +4,10 @@
     <LayoutHeader />
 
     <!-- 主体 -->
-    <div class="layout-main" :class="{ 'no-left': !hasLeftSlot }">
+    <div
+      class="layout-main"
+      :class="{ 'no-left': !hasLeftSlot, reverse: reverse }"
+    >
       <!-- 左侧：有 slot 才渲染 -->
       <div v-if="hasLeftSlot" class="main-left">
         <slot name="left" />
@@ -31,6 +34,20 @@ import LayoutFooter from "./LayoutFooter.vue";
 import LayoutLoading from "./LayoutLoading.vue";
 
 const slots = useSlots();
+
+const props = withDefaults(
+  defineProps<{
+    /**
+     * 左右栏对调：
+     * - false（默认）：left 在左、right 在右
+     * - true：把 left slot 渲染到右侧、right slot 渲染到左侧
+     */
+    reverse?: boolean;
+  }>(),
+  {
+    reverse: false,
+  },
+);
 
 /**
  * 是否提供 left slot：
@@ -81,6 +98,23 @@ const loading = reactive({
 }
 .layout-main.no-left {
   grid-template-columns: 1fr 0.4fr;
+}
+
+/*
+ * reverse：左右栏对调。
+ * 用 order 交换左右两列，列宽比例保持不变（0.4fr 1fr 0.4fr）。
+ */
+.layout-main.reverse .main-left {
+  order: 3;
+}
+.layout-main.reverse .main-middle {
+  order: 2;
+}
+.layout-main.reverse .main-right {
+  order: 1;
+}
+.layout-main.reverse.no-left {
+  grid-template-columns: minmax(220px, 0.4fr) minmax(0, 1fr);
 }
 .main-left,
 .main-middle,

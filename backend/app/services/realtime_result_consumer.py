@@ -174,15 +174,29 @@ class RealtimeResultConsumer:
                     continue
 
                 has_measure = entry.get("body_length_cm") is not None
+                body_length_cm = entry.get("body_length_cm")
+                pred_weight_g = entry.get("pred_weight_g")
+                # 实时链路未单独回传肥满度，这里按与算法一致的口径补算：
+                # condition_factor = 体重(g) / 体长(cm)^3 * 100。
+                condition_factor = None
+                if body_length_cm is not None and pred_weight_g is not None:
+                    try:
+                        bl = float(body_length_cm)
+                        if bl > 0:
+                            condition_factor = round(float(pred_weight_g) / (bl ** 3) * 100.0, 4)
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        condition_factor = None
                 item = {
                     "video_id": session_id,
                     "track_id": track_id,
                     "frame_index": frame_index,
                     "status": "done" if has_measure else "incomplete",
-                    "body_length_cm": entry.get("body_length_cm"),
+                    "body_length_cm": body_length_cm,
                     "body_length_no_tail_cm": entry.get("body_length_no_tail_cm"),
                     "body_height_cm": entry.get("body_height_cm"),
-                    "pred_weight_g": entry.get("pred_weight_g"),
+                    "pred_weight_g": pred_weight_g,
+                    "condition_factor": condition_factor,
+                    "surface_damage_ratio": entry.get("surface_damage_ratio"),
                 }
                 fields = pipeline_fish_to_db_fields(item)
                 fish_id = fields["fish_id"]

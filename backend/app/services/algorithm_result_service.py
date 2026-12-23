@@ -551,6 +551,35 @@ def _fish_row_to_response(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _resolve_live_crop_image(video_id: str, track_id: Any) -> str | None:
+    """录制中实时链路不会把 crop 路径写入数据库，但首帧 crop 已落盘到
+    ``data/jobs/<video_id>/crop_images/first_match/``。这里按 track_id 反查
+    该文件的 data 相对路径，供大屏录制中查看鱼体图像。找不到返回 None。
+    """
+    if video_id is None or track_id is None:
+        return None
+    try:
+        tid = int(track_id)
+    except (TypeError, ValueError):
+        return None
+    if tid < 0:
+        return None
+    from app.paths import JOBS_DIR
+
+    first_dir = JOBS_DIR / video_id / "crop_images" / "first_match"
+    if not first_dir.exists():
+        return None
+    prefix = f"id_{tid}_"
+    try:
+        for entry in first_dir.iterdir():
+            name = entry.name
+            if name.startswith(prefix) and name.endswith("_crop.jpg"):
+                return _path_to_data_relative(str(entry))
+    except OSError:
+        return None
+    return None
+
+
 def video_task_to_response_payload(db: Session, video_id: str) -> dict[str, Any] | None:
     """Query video_task + fish from DB and build a payload for pipeline_result_to_response.
 
@@ -585,6 +614,11 @@ def video_task_to_response_payload(db: Session, video_id: str) -> dict[str, Any]
             "surface_damage_ratio": f.surface_damage_ratio,
             "crop_image_path": f.crop_image_path,
         }
+        # 录制中实时链路未落库 crop 路径，但首帧 crop 已落盘；按 track_id 反查补全。
+        if not row["crop_image_path"]:
+            resolved = _resolve_live_crop_image(f.video_id, f.track_id)
+            if resolved:
+                row["crop_image_path"] = resolved
         fish_rows.append(_fish_row_to_response(row))
 
     summary = {
@@ -617,7 +651,20 @@ def video_task_to_response_payload(db: Session, video_id: str) -> dict[str, Any]
 def fish_record_to_response(item: dict[str, Any]) -> dict[str, Any]:
     out = dict(item)
     out["display_fish_id"] = item.get("track_id")
-    out["crop_image_url"] = algorithm_path_to_static_url(item.get("crop_image_path"))
+    crop_path = item.get("crop_image_path")
+    out["crop_image_url"] = algorithm_path_to_static_url(crop_path)
+    # 录制中的实时 crop 位于 data/jobs/<video_id>/crop_images/first_match/，
+    # 不在 /static 挂载范围内；改用专用接口按 track_id 返回图像。
+    rel = str(crop_path or "").replace("\\", "/").lstrip("/")
+    if rel.startswith("data/"):
+        rel = rel[len("data/"):]
+    if "jobs/" in rel and "/crop_images/first_match/" in rel:
+        video_id = str(item.get("video_id") or "").strip()
+        track_id = item.get("track_id")
+        if video_id and track_id is not None:
+            out["crop_image_url"] = (
+                f"/api/videos/{video_id}/fishes/{track_id}/crop-image"
+            )
     out["fish_condition_image_url"] = algorithm_path_to_static_url(item.get("fish_condition_image_path"))
     out["arched_back_image_url"] = algorithm_path_to_static_url(item.get("arched_back_image_path"))
     return out

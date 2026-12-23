@@ -148,6 +148,37 @@ def enqueue_algorithm_video_pipeline_from_video_task(
     return job.id
 
 
+def enqueue_realtime_finalize(
+    *,
+    video_id: str,
+    input_video: str,
+    force_all_complete: bool = False,
+) -> str:
+    """录制结束后入队轻量收尾任务。
+
+    复用录制生成的 video_id，只补完整性/肥满度/鱼图/grounded_sam.mp4/阶段耗时，
+    不重跑 GPU 检测。
+    """
+    from app.workers.handlers.realtime_finalize import run_realtime_finalize
+
+    q = get_queue()
+    task_token = _task_token(video_id)
+    cancel_algorithm_jobs(video_id)
+    job = q.enqueue(
+        run_realtime_finalize,
+        kwargs={
+            "task_video_id": video_id,
+            "input_video": input_video,
+            "force_all_complete": force_all_complete,
+        },
+        retry=Retry(max=1, interval=[10]),
+        job_timeout=60 * 60 * 8,
+        result_ttl=60 * 60 * 2,
+        failure_ttl=60 * 60,
+    )
+    return job.id
+
+
 def recover_missing_queued_video_tasks() -> dict[str, Any]:
     """Re-enqueue unfinished DB tasks whose RQ jobs disappeared during restart.
 
